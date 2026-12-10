@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::upstream;
 use crate::AppError;
@@ -14,6 +14,7 @@ use crate::AppError;
 pub enum SkillStatus {
     Link,
     Copy,
+    Source,
     None,
 }
 
@@ -36,6 +37,16 @@ pub struct SkillInfo {
     pub modified: i64,
     pub agents: BTreeMap<String, SkillStatus>,
     pub source: Option<upstream::SourceInfo>,
+    pub directory_link: bool,
+    #[serde(flatten)]
+    pub organization: SkillOrganization,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SkillOrganization {
+    pub category: String,
+    pub favorite: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -148,7 +159,16 @@ pub fn scan(root: &Path, home: &Path) -> ScanResult {
                 });
             } else if ft.is_dir() {
                 if let Some(skill) = skills.iter_mut().find(|s| s.name == name) {
-                    skill.agents.insert(agent.id.clone(), SkillStatus::Copy);
+                    let source = fs::canonicalize(&path).ok();
+                    let status = if source
+                        .as_ref()
+                        .is_some_and(|p| central.values().any(|s| s.starts_with(p)))
+                    {
+                        SkillStatus::Source
+                    } else {
+                        SkillStatus::Copy
+                    };
+                    skill.agents.insert(agent.id.clone(), status);
                 } else if path.join("SKILL.md").is_file() {
                     strays.push(StraySkill {
                         agent: agent.id.clone(),
@@ -175,7 +195,7 @@ pub fn scan(root: &Path, home: &Path) -> ScanResult {
         archive_root: archive.to_string_lossy().into_owned(),
         agents,
         skills,
-        archived: scan_skills(&archive),
+        archived: scan_entries(&archive, true),
         orphans,
         strays,
     }
@@ -252,25 +272,47 @@ pub(crate) fn is_dir_entry(entry: &fs::DirEntry) -> bool {
 }
 
 fn scan_skills(root: &Path) -> Vec<SkillInfo> {
+    scan_entries(root, false)
+}
+
+fn scan_entries(root: &Path, archived: bool) -> Vec<SkillInfo> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
     let mut skills: Vec<SkillInfo> = entries
         .flatten()
-        .filter(is_dir_entry)
+        .filter(|entry| {
+            (archived && entry.file_type().is_ok_and(is_directory_link)) || is_dir_entry(entry)
+        })
         // 中央库即 Git 工作区，.git 不是技能
         .filter(|e| e.file_name() != ".git")
         .map(|entry| {
             let path = entry.path();
-            let (files, size_bytes, modified) = dir_stats(&path);
+            let directory_link = entry.file_type().is_ok_and(is_directory_link);
+            let archived_link = archived && directory_link;
+            let (files, size_bytes, modified) = if archived_link {
+                (0, 0, 0)
+            } else {
+                dir_stats(&path)
+            };
             SkillInfo {
                 name: entry.file_name().to_string_lossy().into_owned(),
-                description: skill_description(&path.join("SKILL.md")),
+                description: if archived_link {
+                    String::new()
+                } else {
+                    skill_description(&path.join("SKILL.md"))
+                },
                 size_bytes,
                 files,
                 modified,
                 agents: BTreeMap::new(),
-                source: upstream::source_info(&path),
+                source: if archived_link {
+                    None
+                } else {
+                    upstream::source_info(&path)
+                },
+                directory_link,
+                organization: SkillOrganization::default(),
             }
         })
         .collect();
@@ -330,18 +372,50 @@ fn central_index(root: &Path) -> HashMap<String, PathBuf> {
         .collect()
 }
 
-fn child_dir(base: &Path, name: &str) -> Result<PathBuf, AppError> {
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+fn entry_path(base: &Path, name: &str) -> Result<PathBuf, AppError> {
+    if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name))
+        || name.contains(['/', '\\', ':'])
+        || name.ends_with(['.', ' '])
+        || name.eq_ignore_ascii_case(".git")
+        || name.contains('\0')
+    {
         return Err(AppError::Msg("无效的技能名".into()));
     }
     let canon_base = fs::canonicalize(base)
         .map_err(|_| AppError::Msg(format!("目录不可用：{}", base.display())))?;
-    let canon = fs::canonicalize(base.join(name))
-        .map_err(|_| AppError::Msg(format!("技能不存在：{name}")))?;
-    if canon.parent() != Some(canon_base.as_path()) || !canon.is_dir() {
+    Ok(canon_base.join(name))
+}
+
+fn child_dir(base: &Path, name: &str) -> Result<PathBuf, AppError> {
+    let entry = entry_path(base, name)?;
+    let canon =
+        fs::canonicalize(&entry).map_err(|_| AppError::Msg(format!("技能不存在：{name}")))?;
+    if canon.parent() != entry.parent() || !canon.is_dir() {
         return Err(AppError::Msg("技能路径越界".into()));
     }
     Ok(canon)
+}
+
+/// 归档和恢复移动目录项本身。只解析父目录，最后一级允许是目录链接。
+pub(crate) fn skill_entry(base: &Path, name: &str) -> Result<PathBuf, AppError> {
+    let entry = entry_path(base, name)?;
+    let kind = fs::symlink_metadata(&entry)?.file_type();
+    if !kind.is_dir() && !is_directory_link(kind) {
+        return Err(AppError::Msg(format!("不是技能目录：{name}")));
+    }
+    Ok(entry)
+}
+
+fn is_directory_link(kind: fs::FileType) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        kind.is_symlink_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        kind.is_symlink()
+    }
 }
 
 pub fn skill_dir(root: &Path, name: &str) -> Result<PathBuf, AppError> {
@@ -671,41 +745,131 @@ pub(crate) fn copy_dir(from: &Path, to: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-pub fn archive_skill(root: &Path, home: &Path, skill: &str) -> Result<(), AppError> {
-    let target = skill_dir(root, skill)?;
-    let archive = archive_dir(root);
-    fs::create_dir_all(&archive)?;
+fn checked_archive_dir(root: &Path, create: bool) -> Result<PathBuf, AppError> {
+    let path = archive_dir(root);
+    let expected = fs::canonicalize(
+        path.parent()
+            .ok_or_else(|| AppError::Msg("归档位置无效".into()))?,
+    )?
+    .join("archive");
+    if create && !expected.exists() {
+        fs::create_dir(&expected)?;
+    }
+    let actual = fs::canonicalize(&expected)?;
+    if actual != expected || fs::canonicalize(root).is_ok_and(|central| actual == central) {
+        return Err(AppError::Msg("归档位置必须是中央库旁的独立目录".into()));
+    }
+    Ok(actual)
+}
+
+pub fn archive_skill(
+    root: &Path,
+    home: &Path,
+    skill: &str,
+    copies: &[String],
+) -> Result<(), AppError> {
+    let entry = skill_entry(root, skill)?;
+    let archive = checked_archive_dir(root, true)?;
     let dest = archive.join(skill);
     if fs::symlink_metadata(&dest).is_ok() {
         return Err(AppError::Msg(format!("归档中已有同名技能：{skill}")));
     }
-    remove_links_to(root, home, skill, &target)?;
-    fs::rename(&target, &dest).map_err(|e| AppError::Msg(format!("移动到归档失败：{e}")))
-}
-
-fn remove_links_to(root: &Path, home: &Path, skill: &str, target: &Path) -> Result<(), AppError> {
-    for agent in agents(home, root) {
-        let link = Path::new(&agent.dir).join(skill);
-        if fs::canonicalize(&link).ok().as_deref() != Some(target) {
+    let catalog = agents(home, root);
+    let central = central_index(root);
+    let mut recycle = Vec::new();
+    let mut links = Vec::new();
+    let allowed_home = fs::canonicalize(home)?;
+    if copies
+        .iter()
+        .any(|id| !catalog.iter().any(|agent| &agent.id == id))
+    {
+        return Err(AppError::Msg("待清理的 Agent 已变化，请刷新".into()));
+    }
+    for agent in catalog {
+        let dir = Path::new(&agent.dir);
+        let path = dir.join(skill);
+        let selected = copies.contains(&agent.id);
+        let kind = fs::symlink_metadata(&path).map(|m| m.file_type());
+        let managed = kind.as_ref().is_ok_and(|k| k.is_symlink())
+            && fs::canonicalize(&path)
+                .ok()
+                .as_ref()
+                .zip(central.get(skill))
+                .is_some_and(|(a, b)| a == b);
+        if !managed && !selected {
             continue;
         }
-        fs::remove_dir(&link).or_else(|_| fs::remove_file(&link))?;
+        let expected = allowed_home.join(
+            dir.strip_prefix(home)
+                .map_err(|_| AppError::Msg("Agent 目录无效".into()))?,
+        );
+        if fs::canonicalize(dir)? != expected {
+            return Err(AppError::Msg(format!(
+                "{} 的技能目录是重定向目录，无法安全清理",
+                agent.name
+            )));
+        }
+        if selected {
+            let candidate = child_dir(dir, skill)?;
+            if !kind?.is_dir()
+                || central
+                    .values()
+                    .any(|p| p.starts_with(&candidate) || candidate.starts_with(p))
+                || archive.starts_with(&candidate)
+                || candidate.starts_with(&archive)
+            {
+                return Err(AppError::Msg(format!(
+                    "{} 中的技能不是可清理的独立副本",
+                    agent.name
+                )));
+            }
+            recycle.push(candidate);
+        } else {
+            links.push((path.clone(), fs::read_link(path)?));
+        }
+    }
+    fs::rename(&entry, &dest).map_err(|e| AppError::Msg(format!("移动到归档失败：{e}")))?;
+    let cleanup = || -> Result<(), AppError> {
+        for path in recycle {
+            if !fs::symlink_metadata(&path)?.is_dir() || fs::canonicalize(&path)? != path {
+                return Err(AppError::Msg("副本位置已变化，请刷新".into()));
+            }
+            trash::delete(&path)
+                .map_err(|e| AppError::Msg(format!("{} 移到回收站失败：{e}", path.display())))?;
+        }
+        for (link, original) in links {
+            if fs::read_link(&link)? != original {
+                return Err(AppError::Msg("Agent 链接已变化，请刷新".into()));
+            }
+            fs::remove_dir(&link).or_else(|_| fs::remove_file(&link))?;
+        }
+        Ok(())
+    };
+    if let Err(error) = cleanup() {
+        if fs::symlink_metadata(&entry).is_ok() || fs::rename(&dest, &entry).is_err() {
+            return Err(AppError::Msg(format!(
+                "技能已归档，Agent 清理未完成：{error}"
+            )));
+        }
+        return Err(AppError::Msg(format!(
+            "技能已放回中央库，部分 Agent 清理未完成：{error}"
+        )));
     }
     Ok(())
 }
 
 pub fn restore_skill(root: &Path, skill: &str) -> Result<(), AppError> {
-    let source = child_dir(&archive_dir(root), skill)?;
-    let dest = root.join(skill);
+    let source = skill_entry(&checked_archive_dir(root, false)?, skill)?;
+    fs::create_dir_all(root)?;
+    let dest = entry_path(root, skill)?;
     if fs::symlink_metadata(&dest).is_ok() {
         return Err(AppError::Msg(format!("中央库已有同名技能：{skill}")));
     }
-    fs::create_dir_all(root)?;
     fs::rename(&source, &dest).map_err(|e| AppError::Msg(format!("恢复失败：{e}")))
 }
 
 pub fn delete_archived(root: &Path, skill: &str) -> Result<(), AppError> {
-    let target = child_dir(&archive_dir(root), skill)?;
+    let target = skill_entry(&checked_archive_dir(root, false)?, skill)?;
     trash::delete(&target).map_err(|e| AppError::Msg(format!("移到回收站失败：{e}")))
 }
 
@@ -1017,12 +1181,92 @@ mod tests {
     }
 
     #[test]
+    fn archive_junction_round_trip_and_delete_preserve_source_and_unselected_copy() {
+        let tmp = setup();
+        let home = tmp.path();
+        let root = home.join(".agents/skills");
+        let name = "linked";
+        let source = home.join(".claude/skills").join(name);
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("SKILL.md"), "keep source").unwrap();
+        make_link(&fs::canonicalize(&source).unwrap(), &root.join(name)).unwrap();
+        let other = home.join(".cursor/skills").join(name);
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("SKILL.md"), "keep copy").unwrap();
+        let agent_link = home.join(".qoder/skills").join(name);
+        make_link(&root.join(name), &agent_link).unwrap();
+        assert!(archive_skill(&root, home, name, &["claude".into()]).is_err());
+        assert!(root.join(name).exists());
+        archive_skill(&root, home, name, &[]).unwrap();
+        assert!(fs::symlink_metadata(&agent_link).is_err());
+        let archived = archive_dir(&root).join(name);
+        assert!(
+            fs::symlink_metadata(&archived)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        restore_skill(&root, name).unwrap();
+        assert_eq!(
+            fs::canonicalize(root.join(name)).unwrap(),
+            fs::canonicalize(&source).unwrap()
+        );
+        archive_skill(&root, home, name, &[]).unwrap();
+        delete_archived(&root, name).unwrap();
+        assert!(fs::symlink_metadata(&archived).is_err());
+        assert_eq!(
+            fs::read_to_string(source.join("SKILL.md")).unwrap(),
+            "keep source"
+        );
+        assert_eq!(
+            fs::read_to_string(other.join("SKILL.md")).unwrap(),
+            "keep copy"
+        );
+    }
+
+    #[test]
+    fn archive_recycles_only_selected_agent_copies() {
+        let tmp = setup();
+        let home = tmp.path();
+        let root = home.join(".agents/skills");
+        let retained = home.join(".qoder/skills/beta");
+        fs::create_dir(&retained).unwrap();
+        assert!(archive_skill(&root, home, "../beta", &["claude".into()]).is_err());
+        assert!(archive_skill(&root, home, ".git", &[]).is_err());
+        let collision = archive_dir(&root).join("beta");
+        fs::create_dir_all(&collision).unwrap();
+        assert!(archive_skill(&root, home, "beta", &["claude".into()]).is_err());
+        assert!(home.join(".claude/skills/beta").is_dir());
+        fs::remove_dir(&collision).unwrap();
+        archive_skill(&root, home, "beta", &["claude".into()]).unwrap();
+        assert!(!home.join(".claude/skills/beta").exists());
+        assert!(retained.is_dir());
+        assert_eq!(
+            fs::read_to_string(collision.join("SKILL.md")).unwrap(),
+            "beta"
+        );
+    }
+
+    #[test]
+    fn archive_rejects_redirected_archive_directory() {
+        let tmp = setup();
+        let root = tmp.path().join(".agents/skills");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        make_link(&outside, &archive_dir(&root)).unwrap();
+        assert!(archive_skill(&root, tmp.path(), "beta", &["claude".into()]).is_err());
+        assert!(root.join("beta/SKILL.md").is_file());
+        assert!(tmp.path().join(".claude/skills/beta").is_dir());
+        assert!(!outside.join("beta").exists());
+    }
+
+    #[test]
     fn archive_moves_skill_and_removes_links_but_keeps_copies() {
         let tmp = setup();
         let root = tmp.path().join(".agents/skills");
         let claude = tmp.path().join(".claude/skills");
 
-        archive_skill(&root, tmp.path(), "alpha").unwrap();
+        archive_skill(&root, tmp.path(), "alpha", &[]).unwrap();
         assert!(fs::symlink_metadata(claude.join("alpha")).is_err());
         assert!(archive_dir(&root).join("alpha/SKILL.md").is_file());
 
@@ -1036,7 +1280,7 @@ mod tests {
         assert!(root.join("alpha/SKILL.md").is_file());
         assert!(scan(&root, tmp.path()).archived.is_empty());
 
-        archive_skill(&root, tmp.path(), "beta").unwrap();
+        archive_skill(&root, tmp.path(), "beta", &[]).unwrap();
         assert!(claude.join("beta").is_dir());
         assert!(scan(&root, tmp.path()).archived[0].name == "beta");
     }

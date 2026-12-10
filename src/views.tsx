@@ -50,6 +50,7 @@ function AgentAvatar({ agent, className }: { agent: AgentInfo; className: string
 }
 
 const statusMeta: Record<Status, { label: string; icon: IconName }> = {
+  source: { label: "源目录", icon: "folder" },
   link: { label: "已链接", icon: "link" },
   copy: { label: "独立副本", icon: "copy" },
   none: { label: "未安装", icon: "dash" },
@@ -91,8 +92,23 @@ const totalFiles = (data: ScanResult) =>
 const totalSize = (data: ScanResult) =>
   data.skills.reduce((sum, skill) => sum + skill.sizeBytes, 0);
 
+interface LibraryFilters {
+  query: string;
+  category: string;
+  favorites: boolean;
+}
+
+interface OrganizationActions {
+  onFavorite: (skill: SkillInfo) => void;
+  onCategory: (skill: SkillInfo) => void;
+}
+
 export function Library({
   data,
+  filters,
+  onFilters,
+  onFavorite,
+  onCategory,
   onOpen,
   onAdd,
   onMergeAll,
@@ -106,8 +122,10 @@ export function Library({
   checking,
   onCheckUpdates,
   onUpdate,
-}: {
+}: OrganizationActions & {
   data: ScanResult;
+  filters: LibraryFilters;
+  onFilters: (filters: LibraryFilters) => void;
   onOpen: (name: string) => void;
   onAdd: () => void;
   onMergeAll: (skills: string[]) => void;
@@ -122,14 +140,18 @@ export function Library({
   onCheckUpdates: () => void;
   onUpdate: (name: string) => void;
 }) {
-  const [query, setQuery] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const totals = countByStatus(data);
   const copiesBySkill = data.skills
     .filter((skill) => Object.values(skill.agents).includes("copy"))
     .map((skill) => skill.name);
+  const categories = [...new Set(data.skills.map(skill => skill.category).filter(Boolean))].sort();
+  const categoryFilter = filters.category.startsWith("category:") && !categories.includes(filters.category.slice(9))
+    ? "*" : filters.category;
   const filtered = data.skills.filter((skill) =>
-    skill.name.toLowerCase().includes(query.trim().toLowerCase()),
+    skill.name.toLowerCase().includes(filters.query.trim().toLowerCase())
+    && (!filters.favorites || skill.favorite)
+    && (categoryFilter === "*" || categoryFilter === (skill.category ? "category:" + skill.category : "")),
   );
 
   return (
@@ -149,8 +171,8 @@ export function Library({
           <label className="search">
             <Icon name="search" />
             <input
-              value={query}
-              onChange={(event) => setQuery(event.currentTarget.value)}
+              value={filters.query}
+              onChange={(event) => onFilters({ ...filters, query: event.currentTarget.value })}
               placeholder="搜索技能"
               aria-label="搜索技能"
             />
@@ -208,11 +230,22 @@ export function Library({
         </div>
       )}
       <section className="group plain">
-        <div className="group-head">
-          <span className="gh-title">
-            <b>全部技能</b>
+        <div className="group-head library-heading">
+          <div className="gh-title">
+            <div className="seg" role="group" aria-label="收藏筛选">
+              <button className={!filters.favorites ? "on" : ""} aria-pressed={!filters.favorites}
+                onClick={() => onFilters({ ...filters, favorites: false })}>全部技能</button>
+              <button className={filters.favorites ? "on" : ""} aria-pressed={filters.favorites}
+                onClick={() => onFilters({ ...filters, favorites: true })}>我的收藏</button>
+            </div>
+            <select className="category-filter" aria-label="筛选分类" value={categoryFilter}
+              onChange={event => onFilters({ ...filters, category: event.target.value })}>
+              <option value="*">全部分类</option>
+              <option value="">未分类</option>
+              {categories.map(name => <option key={name} value={"category:" + name}>{name}</option>)}
+            </select>
             <span className="count">{filtered.length} 个</span>
-          </span>
+          </div>
           <span className="gh-tools">
             <button
               className="btn ghost"
@@ -273,6 +306,12 @@ export function Library({
                       </em>
                     </span>
                     <span className="card-acts">
+                      <button className="favorite" aria-pressed={skill.favorite}
+                        title={skill.favorite ? "取消收藏" : "收藏"}
+                        aria-label={`${skill.favorite ? "取消收藏" : "收藏"} ${skill.name}`}
+                        onClick={event => { event.stopPropagation(); onFavorite(skill); }}>
+                        <Icon name="star" />
+                      </button>
                       {update && (
                         <button
                           title={`更新到 ${update.latest.slice(0, 7)}`}
@@ -330,8 +369,14 @@ export function Library({
                         </span>
                       )}
                       {copies > 0 && <span className="copy-pill">{copies} 个副本</span>}
-                      {linked.length === 0 && copies === 0 && <span className="none">未安装</span>}
+                      {Object.values(skill.agents).includes("source") && <span className="none">源目录</span>}
+                      {Object.values(skill.agents).every(status => status === "none") && <span className="none">未安装</span>}
                     </span>
+                    <button className="category-chip" title={`设置 ${skill.name} 的分类`}
+                      aria-label={`设置 ${skill.name} 的分类`}
+                      onClick={event => { event.stopPropagation(); onCategory(skill); }}>
+                      {skill.category || "设置分类"}
+                    </button>
                   </div>
                 </div>
               );
@@ -345,7 +390,7 @@ export function Library({
             <p>
               {data.skills.length === 0
                 ? "点右上角「添加技能」，选择包含 SKILL.md 的文件夹。"
-                : "换个关键词试试。"}
+                : "试试其他分类、收藏范围或关键词。"}
             </p>
           </div>
         )}
@@ -358,6 +403,8 @@ export function Library({
 export function Detail({
   data,
   skill,
+  onFavorite,
+  onCategory,
   onBack,
   onCreateLink,
   onRemoveLink,
@@ -374,7 +421,7 @@ export function Detail({
   onCheckUpdates,
   onUpdate,
   onAttachSource,
-}: {
+}: OrganizationActions & {
   data: ScanResult;
   skill: SkillInfo;
   onBack: () => void;
@@ -418,6 +465,9 @@ export function Detail({
           </div>
         </div>
         <div className="acts">
+          <button className="btn secondary favorite" aria-pressed={skill.favorite} onClick={() => onFavorite(skill)}>
+            <Icon name="star" />{skill.favorite ? "已收藏" : "收藏"}
+          </button>
           <button className="btn secondary" onClick={onArchive}>
             <Icon name="archive" />
             归档
@@ -521,6 +571,10 @@ export function Detail({
                   关联更新来源
                 </button>
               )}
+            </div>
+            <div className="irow">
+              <span className="k">分类</span>
+              <button className="category-chip" onClick={() => onCategory(skill)}>{skill.category || "设置分类"}</button>
             </div>
             <div className="irow">
               <span className="k">大小</span>
@@ -745,8 +799,8 @@ export function Archive({
             <span className="a-t">
               <b>{skill.name}</b>
               <code>
-                {formatSize(skill.sizeBytes)} · {skill.files.toLocaleString()} 个文件 ·{" "}
-                {formatDate(skill.modified)}修改
+                {skill.directoryLink ? "目录链接" : `${formatSize(skill.sizeBytes)} · ${skill.files.toLocaleString()} 个文件 · ${formatDate(skill.modified)}修改`}
+                {skill.category && ` · ${skill.category}`}{skill.favorite && " · 已收藏"}
               </code>
             </span>
             <button className="btn ghost" onClick={() => onRestore(skill.name)}>
