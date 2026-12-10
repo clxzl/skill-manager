@@ -10,9 +10,10 @@ Built with Tauri 2, React 19, TypeScript, and Rust.
 
 - **Central skill library**: stored at `~/.agents/skills` by default. Each skill's `SKILL.md` name and description are scanned and shown with file count, size, and modification time.
 - **Multi-agent link management**: Claude Code, Codex, Qoder, Qoder CN, Cursor, Zcode, DeepSeek Harness, Workbuddy, Workbuddy AI, Trae, and Trae CN. Only agents present on the machine are listed.
-- **Clear per-agent status**: every skill is marked as **linked**, **copy**, or **missing** for each agent.
+- **Categories and favorites**. Star a skill on its card, or click its category to assign, change, or clear it. Combine the category and favorites filters with a name search. These preferences are saved locally for each library and survive archiving and restoring.
+- **Per-agent status** distinguishes linked skills, independent copies, source directories, and missing skills.
 - **Safe operations**: create links, replace an independent copy with a link to the central library, or merge copies. Overwrite and delete actions require confirmation.
-- **Archive and restore**: move skills you do not need right now into an archive (default `~/.agents/archive`) and restore them later. Permanent deletion goes through the system recycle bin.
+- **Archive and restore**. Archiving removes managed agent links. Select individual agent copies to move them to the recycle bin. For linked library entries, only the link moves into the archive. Restore skills from the archive view.
 - **Install from a repository**: accepts `skill@owner/repo`, `owner/repo`, `https://github.com/owner/repo`, and `file://` URLs. Detects either a root `SKILL.md` or `skills/*/SKILL.md`, installs from a shallow clone, and never copies `.git`.
 - **Git sync**: commits local changes, fetches and rebases onto the remote branch, then pushes. On conflict, the sync stops and lists the conflicting files for manual resolution. Force push is never used.
 - **Auto-sync**: optional background sync every 5/10/30/60 minutes (off by default), configured in Settings. Keeps running on schedule while the window is hidden to the tray.

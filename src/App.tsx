@@ -11,6 +11,7 @@ import {
   deleteArchived,
   formatHome,
   mergeCopies,
+  organizeSkill,
   removeLink,
   removeOrphans,
   replaceWithLink,
@@ -23,6 +24,8 @@ import {
   syncStatus,
   updateSkill,
   type ScanResult,
+  type SkillInfo,
+  type SkillOrganization,
   type SkillUpdate,
   type SyncStatus,
 } from "./api";
@@ -41,9 +44,11 @@ interface SheetState {
   warn?: string;
   confirmLabel: string;
   inputPlaceholder?: string;
+  suggestions?: string[];
+  copyOptions?: { id: string; name: string }[];
   altLabel?: string;
   onAlt?: () => void;
-  onConfirm: (input: string) => void | Promise<unknown>;
+  onConfirm: (input: string, copyAgents: string[]) => void | Promise<unknown>;
 }
 
 const NAV: { id: View; label: string; icon: IconName; tint: string }[] = [
@@ -63,6 +68,8 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [sheet, setSheet] = useState<SheetState | null>(null);
   const [sheetInput, setSheetInput] = useState("");
+  const [copyAgents, setCopyAgents] = useState<string[]>([]);
+  const [libraryFilters, setLibraryFilters] = useState({ query: "", category: "*", favorites: false });
   const [theme, setTheme] = useState<Theme>(getTheme);
   const [autoSync, setAutoSyncState] = useState<AutoSyncSetting>(getAutoSync);
   const [tidying, setTidying] = useState(false);
@@ -459,16 +466,55 @@ export default function App() {
   };
 
   const archiveCurrent = (name: string) => {
+    const skill = data?.skills.find((item) => item.name === name);
+    const copies = data?.agents.filter((agent) => skill?.agents[agent.id] === "copy") ?? [];
+    setCopyAgents([]);
     setSheet({
       title: "归档技能？",
-      desc: `${name} 会移出中央库，指向它的链接会一并移除。归档后可以恢复或删除。`,
-      warn: "Agent 目录里的独立副本不会被删除，仍会保留。",
+      desc: skill?.directoryLink
+        ? `${name} 是目录链接。归档会移动链接本身，并移除对应的 Agent 链接。源文件保留在原位置。`
+        : `${name} 会移入归档，并移除对应的 Agent 链接。可在归档页恢复。`,
+      copyOptions: copies,
       confirmLabel: "归档",
-      onConfirm: async () => {
-        if (await apply(() => archiveSkill(name), "已归档")) setDetail(null);
+      onConfirm: async (_, selected) => {
+        const message = selected.length ? `已归档，${selected.length} 个副本已移到回收站` : "已归档";
+        if (await apply(() => archiveSkill(name, selected), message)) {
+          setDetail(null);
+        } else {
+          await refresh();
+        }
       },
     });
   };
+
+  const saveOrganization = async (skill: SkillInfo, change: Partial<SkillOrganization>) => {
+    if (!data) return;
+    const library = data.centralRoot;
+    try {
+      const saved = await organizeSkill(library, skill.name, change);
+      setData(prev => {
+        if (prev?.centralRoot !== library) return prev;
+        const patch = change.favorite === undefined ? { category: saved.category } : { favorite: saved.favorite };
+        return { ...prev, skills: prev.skills.map(item => item.name === skill.name ? { ...item, ...patch } : item) };
+      });
+    } catch (error) {
+      showToast(String(error));
+    }
+  };
+
+  const editCategory = (skill: SkillInfo) => {
+    setSheetInput(skill.category);
+    setSheet({
+      title: `设置 ${skill.name} 的分类`,
+      desc: "选择已有分类或输入新名称。清空后保存即可移除分类。",
+      inputPlaceholder: "分类名称",
+      suggestions: [...new Set(data?.skills.map(item => item.category).filter(Boolean))].sort(),
+      confirmLabel: "保存",
+      onConfirm: (category) => saveOrganization(skill, { category }),
+    });
+  };
+
+  const toggleFavorite = (skill: SkillInfo) => void saveOrganization(skill, { favorite: !skill.favorite });
 
   const restoreArchived = (name: string) => {
     void apply(() => restoreSkill(name), "已恢复到中央库");
@@ -478,7 +524,7 @@ export default function App() {
     setSheet({
       title: "删除归档中的技能？",
       desc: `${name} 会被移到系统回收站，中央库和归档里都不再保留。`,
-      warn: "这是唯一真实副本，只能从回收站找回。",
+      warn: "可从系统回收站找回。目录链接只移除链接本身。",
       confirmLabel: "删除",
       onConfirm: () => apply(() => deleteArchived(name), "已删除"),
     });
@@ -491,6 +537,8 @@ export default function App() {
         <Detail
           data={data}
           skill={current}
+          onFavorite={toggleFavorite}
+          onCategory={editCategory}
           onBack={() => setDetail(null)}
           onCreateLink={(agent) =>
             void apply(() => createLink(current.name, agent), "已创建链接")
@@ -520,6 +568,10 @@ export default function App() {
       ) : (
         <Library
           data={data}
+          filters={libraryFilters}
+          onFilters={setLibraryFilters}
+          onFavorite={toggleFavorite}
+          onCategory={editCategory}
           onOpen={setDetail}
           onAdd={addFromRepo}
           onMergeAll={mergeAll}
@@ -650,9 +702,27 @@ export default function App() {
                 value={sheetInput}
                 onChange={(event) => setSheetInput(event.currentTarget.value)}
                 placeholder={sheet.inputPlaceholder}
+                list={sheet.suggestions ? "skill-categories" : undefined}
+                aria-label={sheet.inputPlaceholder}
                 spellCheck={false}
                 autoFocus
               />
+            )}
+            {sheet.suggestions && <datalist id="skill-categories">
+              {sheet.suggestions.map(category => <option key={category} value={category} />)}
+            </datalist>}
+            {!!sheet.copyOptions?.length && (
+              <fieldset className="archive-copies">
+                <legend>同时移到回收站的独立副本</legend>
+                {sheet.copyOptions.map(agent => (
+                  <label key={agent.id}>
+                    <input type="checkbox" checked={copyAgents.includes(agent.id)}
+                      onChange={event => setCopyAgents(event.target.checked
+                        ? [...copyAgents, agent.id] : copyAgents.filter(id => id !== agent.id))} />
+                    {agent.name}
+                  </label>
+                ))}
+              </fieldset>
             )}
             {sheet.warn && (
               <div className="warnbox">
@@ -678,12 +748,12 @@ export default function App() {
               </button>
               <button
                 className="btn primary"
-                disabled={sheet.inputPlaceholder !== undefined && !sheetInput.trim()}
+                disabled={sheet.inputPlaceholder !== undefined && !sheet.suggestions && !sheetInput.trim()}
                 onClick={() => {
                   const action = sheet.onConfirm;
                   const input = sheetInput;
                   setSheet(null);
-                  void action(input);
+                  void action(input, copyAgents);
                 }}
               >
                 {sheet.confirmLabel}

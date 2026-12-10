@@ -550,6 +550,43 @@ h1 {
   align-items: center;
   gap: 2px;
 }
+.library-heading, .library-heading .gh-title, .library-heading .gh-tools {
+  flex-wrap: wrap;
+}
+.category-filter, .category-chip {
+  font: inherit;
+  color: var(--ink2);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 4px 8px;
+  max-width: 16em;
+}
+.category-chip {
+  color: var(--blue-text);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.favorite[aria-pressed="true"] svg {
+  fill: var(--orange);
+  color: var(--orange-text);
+}
+.archive-copies {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin: 16px 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.archive-copies label {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
 .gh-tools .btn.secondary {
   height: 28px;
   padding: 0 12px;

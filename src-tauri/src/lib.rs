@@ -2,6 +2,7 @@ mod scan;
 mod sync;
 mod upstream;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -38,6 +39,8 @@ struct Config {
     remote_user: Option<String>,
     #[serde(default)]
     credential: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    libraries: BTreeMap<PathBuf, BTreeMap<String, scan::SkillOrganization>>,
 }
 
 fn decorate(mut status: SyncStatus, config: &Config) -> SyncStatus {
@@ -54,11 +57,67 @@ struct AppState {
     home: PathBuf,
     config_path: PathBuf,
     config: Mutex<Config>,
+    archive_lock: Mutex<()>,
 }
 
 impl AppState {
     fn root(&self) -> PathBuf {
         PathBuf::from(&self.config.lock().unwrap().central_root)
+    }
+
+    fn scan(&self, root: &Path) -> ScanResult {
+        let mut result = scan::scan(root, &self.home);
+        let key = fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+        let config = self.config.lock().unwrap();
+        if let Some(entries) = config.libraries.get(&key) {
+            for skill in result.skills.iter_mut().chain(&mut result.archived) {
+                if let Some(value) = entries.get(&skill.name) {
+                    skill.organization = value.clone();
+                }
+            }
+        }
+        result
+    }
+
+    fn organize(
+        &self,
+        library: &str,
+        skill: &str,
+        category: Option<String>,
+        favorite: Option<bool>,
+    ) -> Result<scan::SkillOrganization, AppError> {
+        self.edit_config(|config| {
+            if config.central_root != library {
+                return Err(AppError::Msg("中央库已切换，请刷新".into()));
+            }
+            let root = fs::canonicalize(&config.central_root)?;
+            scan::skill_entry(&root, skill)?;
+            let entries = config.libraries.entry(root).or_default();
+            let value = entries.entry(skill.to_owned()).or_default();
+            if let Some(category) = category {
+                value.category = category.trim().to_owned();
+            }
+            if let Some(favorite) = favorite {
+                value.favorite = favorite;
+            }
+            let updated = value.clone();
+            if updated == scan::SkillOrganization::default() {
+                entries.remove(skill);
+            }
+            Ok(updated)
+        })
+    }
+
+    fn edit_config<T>(
+        &self,
+        edit: impl FnOnce(&mut Config) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let mut current = self.config.lock().unwrap();
+        let mut updated = current.clone();
+        let result = edit(&mut updated)?;
+        save_config(&self.config_path, &updated)?;
+        *current = updated;
+        Ok(result)
     }
 }
 
@@ -71,6 +130,7 @@ fn load_config(path: &Path, default_root: &Path) -> Config {
             central_root: default_root.to_string_lossy().into_owned(),
             remote_user: None,
             credential: false,
+            libraries: BTreeMap::new(),
         })
 }
 
@@ -78,13 +138,15 @@ fn save_config(path: &Path, config: &Config) -> Result<(), AppError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, serde_json::to_vec_pretty(config)?)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    serde_json::to_writer_pretty(&mut tmp, config)?;
+    tmp.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
 
 #[tauri::command]
 fn scan_library(state: State<AppState>) -> Result<ScanResult, AppError> {
-    Ok(scan::scan(&state.root(), &state.home))
+    Ok(state.scan(&state.root()))
 }
 
 #[tauri::command]
@@ -93,11 +155,22 @@ fn set_central_root(path: String, state: State<AppState>) -> Result<ScanResult, 
     if !root.is_absolute() || !root.is_dir() {
         return Err(AppError::Msg("请选择一个存在的绝对路径".into()));
     }
-    let mut config = state.config.lock().unwrap().clone();
-    config.central_root = path;
-    save_config(&state.config_path, &config)?;
-    *state.config.lock().unwrap() = config;
-    Ok(scan::scan(&root, &state.home))
+    state.edit_config(|config| {
+        config.central_root = path;
+        Ok(())
+    })?;
+    Ok(state.scan(&root))
+}
+
+#[tauri::command]
+fn organize_skill(
+    library: String,
+    skill: String,
+    category: Option<String>,
+    favorite: Option<bool>,
+    state: State<AppState>,
+) -> Result<scan::SkillOrganization, AppError> {
+    state.organize(&library, &skill, category, favorite)
 }
 
 #[tauri::command]
@@ -108,7 +181,7 @@ fn create_link(
 ) -> Result<ScanResult, AppError> {
     let root = state.root();
     scan::create_link(&root, &state.home, &skill, &agent)?;
-    Ok(scan::scan(&root, &state.home))
+    Ok(state.scan(&root))
 }
 
 #[tauri::command]
@@ -119,7 +192,7 @@ fn remove_link(
 ) -> Result<ScanResult, AppError> {
     let root = state.root();
     scan::remove_link(&root, &state.home, &skill, &agent)?;
-    Ok(scan::scan(&root, &state.home))
+    Ok(state.scan(&root))
 }
 
 #[tauri::command]
@@ -130,56 +203,68 @@ fn replace_with_link(
 ) -> Result<ScanResult, AppError> {
     let root = state.root();
     scan::replace_with_link(&root, &state.home, &skill, &agent)?;
-    Ok(scan::scan(&root, &state.home))
+    Ok(state.scan(&root))
 }
 
 #[tauri::command]
 fn merge_copies(skill: String, state: State<AppState>) -> Result<ScanResult, AppError> {
     let root = state.root();
     scan::merge_copies(&root, &state.home, &skill)?;
-    Ok(scan::scan(&root, &state.home))
+    Ok(state.scan(&root))
 }
 
 #[tauri::command]
 fn remove_orphans(agent: String, state: State<AppState>) -> Result<ScanResult, AppError> {
     let root = state.root();
     scan::remove_orphans(&root, &state.home, &agent)?;
-    Ok(scan::scan(&root, &state.home))
+    Ok(state.scan(&root))
 }
 
 #[tauri::command(async)]
 fn add_skill(source: String, state: State<AppState>) -> Result<ScanResult, AppError> {
     let root = state.root();
     scan::add_skill(&root, &source)?;
-    Ok(scan::scan(&root, &state.home))
+    Ok(state.scan(&root))
 }
 
 #[tauri::command(async)]
 fn add_skill_repo(source: String, state: State<AppState>) -> Result<ScanResult, AppError> {
     let root = state.root();
     scan::add_skill_from_repo(&root, &source)?;
-    Ok(scan::scan(&root, &state.home))
+    Ok(state.scan(&root))
 }
 
 #[tauri::command]
-fn archive_skill(skill: String, state: State<AppState>) -> Result<ScanResult, AppError> {
+fn archive_skill(
+    skill: String,
+    copy_agents: Option<Vec<String>>,
+    state: State<AppState>,
+) -> Result<ScanResult, AppError> {
+    let _guard = state.archive_lock.lock().unwrap();
     let root = state.root();
-    scan::archive_skill(&root, &state.home, &skill)?;
-    Ok(scan::scan(&root, &state.home))
+    scan::archive_skill(
+        &root,
+        &state.home,
+        &skill,
+        copy_agents.as_deref().unwrap_or_default(),
+    )?;
+    Ok(state.scan(&root))
 }
 
 #[tauri::command]
 fn restore_skill(skill: String, state: State<AppState>) -> Result<ScanResult, AppError> {
+    let _guard = state.archive_lock.lock().unwrap();
     let root = state.root();
     scan::restore_skill(&root, &skill)?;
-    Ok(scan::scan(&root, &state.home))
+    Ok(state.scan(&root))
 }
 
 #[tauri::command]
 fn delete_archived(skill: String, state: State<AppState>) -> Result<ScanResult, AppError> {
+    let _guard = state.archive_lock.lock().unwrap();
     let root = state.root();
     scan::delete_archived(&root, &skill)?;
-    Ok(scan::scan(&root, &state.home))
+    Ok(state.scan(&root))
 }
 
 #[tauri::command(async)]
@@ -191,7 +276,7 @@ fn check_updates(state: State<AppState>) -> upstream::UpdateReport {
 fn update_skill(skill: String, state: State<AppState>) -> Result<ScanResult, AppError> {
     let root = state.root();
     upstream::update_skill(&root, &skill)?;
-    Ok(scan::scan(&root, &state.home))
+    Ok(state.scan(&root))
 }
 
 #[tauri::command(async)]
@@ -202,7 +287,7 @@ fn attach_source(
 ) -> Result<ScanResult, AppError> {
     let root = state.root();
     upstream::attach_source(&root, &skill, &source)?;
-    Ok(scan::scan(&root, &state.home))
+    Ok(state.scan(&root))
 }
 
 #[tauri::command(async)]
@@ -220,14 +305,12 @@ fn connect_remote(
 ) -> Result<SyncStatus, AppError> {
     let root = state.root();
     let credential = sync::connect(&root, remote.trim(), username.trim(), token.trim())?;
-    let config = {
-        let mut config = state.config.lock().unwrap();
+    state.edit_config(|config| {
         config.remote_user = Some(username.trim().to_string()).filter(|value| !value.is_empty());
         config.credential = credential;
-        config.clone()
-    };
-    save_config(&state.config_path, &config)?;
-    Ok(decorate(sync::status(&root), &config))
+        Ok(())
+    })?;
+    Ok(decorate(sync::status(&root), &state.config.lock().unwrap()))
 }
 
 #[tauri::command(async)]
@@ -286,6 +369,7 @@ pub fn run() {
                 home,
                 config_path,
                 config: Mutex::new(config),
+                archive_lock: Mutex::new(()),
             });
 
             let open = MenuItem::with_id(app, "open", "打开主窗口", true, None::<&str>)?;
@@ -326,6 +410,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             scan_library,
+            organize_skill,
             set_central_root,
             create_link,
             remove_link,
@@ -348,4 +433,61 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod organization_tests {
+    use super::*;
+
+    #[test]
+    fn preferences_survive_restart_archive_and_restore_and_stay_with_library() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let root = home.join("skills");
+        let path = home.join("config.json");
+        fs::create_dir_all(root.join("one")).unwrap();
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({"centralRoot":root})).unwrap(),
+        )
+        .unwrap();
+        let start = || AppState {
+            home: home.to_owned(),
+            config_path: path.clone(),
+            config: Mutex::new(load_config(&path, &root)),
+            archive_lock: Mutex::new(()),
+        };
+        let state = start();
+        let library = root.to_str().unwrap();
+        state
+            .organize(library, "one", Some(" 开发 ".into()), None)
+            .unwrap();
+        state.organize(library, "one", None, Some(true)).unwrap();
+        let state = start();
+        let saved = state.scan(&root).skills[0].organization.clone();
+        assert_eq!(saved.category, "开发");
+        assert!(saved.favorite);
+        scan::archive_skill(&root, home, "one", &[]).unwrap();
+        assert_eq!(state.scan(&root).archived[0].organization, saved);
+        scan::restore_skill(&root, "one").unwrap();
+        assert_eq!(state.scan(&root).skills[0].organization, saved);
+        let other = home.join("other");
+        fs::create_dir_all(other.join("one")).unwrap();
+        assert_eq!(
+            state.scan(&other).skills[0].organization,
+            Default::default()
+        );
+        assert!(
+            state
+                .organize(other.to_str().unwrap(), "one", None, Some(false))
+                .is_err()
+        );
+        state
+            .organize(library, "one", Some(String::new()), Some(false))
+            .unwrap();
+        assert_eq!(
+            start().scan(&root).skills[0].organization,
+            Default::default()
+        );
+    }
 }

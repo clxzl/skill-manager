@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 
-export type Status = "link" | "copy" | "none";
+export type Status = "link" | "copy" | "source" | "none";
 
 export interface AgentInfo {
   id: string;
@@ -16,7 +16,12 @@ export interface SkillSource {
   commit: string;
 }
 
-export interface SkillInfo {
+export interface SkillOrganization {
+  category: string;
+  favorite: boolean;
+}
+
+export interface SkillInfo extends SkillOrganization {
   name: string;
   description: string;
   sizeBytes: number;
@@ -24,6 +29,7 @@ export interface SkillInfo {
   modified: number;
   agents: Record<string, Status>;
   source: SkillSource | null;
+  directoryLink: boolean;
 }
 
 export interface SkillUpdate {
@@ -83,6 +89,8 @@ export interface SyncStatus {
 }
 
 export const scanLibrary = () => invoke<ScanResult>("scan_library");
+export const organizeSkill = (library: string, skill: string, change: Partial<SkillOrganization>) =>
+  invoke<SkillOrganization>("organize_skill", { library, skill, ...change });
 export const setCentralRoot = (path: string) =>
   invoke<ScanResult>("set_central_root", { path });
 export const createLink = (skill: string, agent: string) =>
@@ -99,8 +107,8 @@ export const addSkill = (source: string) =>
   invoke<ScanResult>("add_skill", { source });
 export const addSkillRepo = (source: string) =>
   invoke<ScanResult>("add_skill_repo", { source });
-export const archiveSkill = (skill: string) =>
-  invoke<ScanResult>("archive_skill", { skill });
+export const archiveSkill = (skill: string, copyAgents: string[]) =>
+  invoke<ScanResult>("archive_skill", { skill, copyAgents });
 export const restoreSkill = (skill: string) =>
   invoke<ScanResult>("restore_skill", { skill });
 export const deleteArchived = (skill: string) =>
