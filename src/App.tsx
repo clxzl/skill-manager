@@ -1,28 +1,37 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   addSkill,
   addSkillRepo,
   archiveSkill,
   attachSource,
+  checkAppUpdate,
   checkUpdates,
   connectRemote,
+  currentAppVersion,
   createLink,
   deleteArchived,
   formatHome,
+  getMarketRepo,
+  marketInstall,
+  marketPublish,
   mergeCopies,
   organizeSkill,
   removeLink,
   removeOrphans,
   replaceWithLink,
+  relaunchApp,
   restoreSkill,
   revealAgent,
   revealSkill,
   scanLibrary,
   setCentralRoot,
+  setMarketRepo as saveMarketRepo,
   syncNow,
   syncStatus,
   updateSkill,
+  type AppUpdateHandle,
   type ScanResult,
   type SkillInfo,
   type SkillOrganization,
@@ -33,10 +42,19 @@ import { Icon, type IconName } from "./icons";
 import { applyTheme, getTheme, type Theme } from "./theme";
 import { getAutoSync, setAutoSync as saveAutoSync, type AutoSyncSetting } from "./autoSync";
 import logo from "./assets/logo.png";
-import { Archive, Detail, Library, Settings, SyncView, Targets } from "./views";
+import {
+  Archive,
+  Detail,
+  Library,
+  MarketView,
+  Settings,
+  SyncView,
+  Targets,
+  type AppUpdateState,
+} from "./views";
 import "./styles.css";
 
-type View = "library" | "targets" | "archive" | "sync" | "settings";
+type View = "library" | "market" | "targets" | "archive" | "sync" | "settings";
 
 interface SheetState {
   title: string;
@@ -53,6 +71,7 @@ interface SheetState {
 
 const NAV: { id: View; label: string; icon: IconName; tint: string }[] = [
   { id: "library", label: "技能库", icon: "stack", tint: "blue" },
+  { id: "market", label: "技能市场", icon: "store", tint: "orange" },
   { id: "targets", label: "目标 Agent", icon: "branch", tint: "purple" },
   { id: "archive", label: "归档", icon: "archive", tint: "gray" },
   { id: "sync", label: "同步", icon: "sync", tint: "green" },
@@ -75,6 +94,11 @@ export default function App() {
   const [tidying, setTidying] = useState(false);
   const [checking, setChecking] = useState(false);
   const [updates, setUpdates] = useState<Record<string, SkillUpdate>>({});
+  const [marketRepo, setMarketRepo] = useState("");
+  const [appVersion, setAppVersion] = useState<string | null>(null);
+  const [appUpdate, setAppUpdate] = useState<AppUpdateState>({ status: "idle" });
+  const appUpdateRef = useRef<AppUpdateHandle | null>(null);
+  const appUpdateBusyRef = useRef(false);
   const toastTimer = useRef<number | undefined>(undefined);
   const syncingRef = useRef(false);
 
@@ -103,6 +127,106 @@ export default function App() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    getMarketRepo()
+      .then(setMarketRepo)
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    currentAppVersion()
+      .then(setAppVersion)
+      .catch(() => {});
+  }, []);
+
+  useEffect(
+    () => () => {
+      void appUpdateRef.current?.close().catch(() => {});
+    },
+    [],
+  );
+
+  const runAppUpdateCheck = useCallback(
+    async (silent = false) => {
+      if (appUpdateBusyRef.current) {
+        if (!silent) showToast("正在检查更新…");
+        return;
+      }
+      appUpdateBusyRef.current = true;
+      setAppUpdate({ status: "checking" });
+      try {
+        const update = await checkAppUpdate();
+        const previous = appUpdateRef.current;
+        appUpdateRef.current = update ?? null;
+        if (previous && previous !== update) void previous.close().catch(() => {});
+        if (!update) {
+          setAppUpdate({ status: "latest", checkedAt: Date.now() });
+          if (!silent) showToast("当前已是最新版本");
+          return;
+        }
+        setAppUpdate({
+          status: "available",
+          version: update.version,
+          date: update.date,
+          body: update.body,
+        });
+        showToast(
+          silent
+            ? `发现新版本 v${update.version}，可在「设置 › 软件更新」中安装`
+            : `发现新版本 v${update.version}`,
+        );
+      } catch (error) {
+        if (silent) {
+          setAppUpdate({ status: "idle" });
+        } else {
+          const message = String(error);
+          setAppUpdate({ status: "error", message });
+          showToast(`检查更新失败：${message}`);
+        }
+      } finally {
+        appUpdateBusyRef.current = false;
+      }
+    },
+    [showToast],
+  );
+
+  const installAppUpdate = useCallback(async () => {
+    const update = appUpdateRef.current;
+    if (!update || appUpdateBusyRef.current) return;
+    appUpdateBusyRef.current = true;
+    let downloaded = 0;
+    let total: number | null = null;
+    setAppUpdate({ status: "downloading", version: update.version, downloaded: 0, total: null });
+    try {
+      await update.downloadAndInstall(
+        (event) => {
+          if (event.event === "Started") {
+            total = event.data.contentLength ?? null;
+            setAppUpdate({ status: "downloading", version: update.version, downloaded: 0, total });
+          } else if (event.event === "Progress") {
+            downloaded += event.data.chunkLength;
+            setAppUpdate({ status: "downloading", version: update.version, downloaded, total });
+          } else {
+            setAppUpdate({ status: "installing", version: update.version });
+          }
+        },
+        { restartAfterInstall: true },
+      );
+      await relaunchApp();
+    } catch (error) {
+      const message = String(error);
+      setAppUpdate({ status: "error", message });
+      showToast(`更新失败：${message}`);
+    } finally {
+      appUpdateBusyRef.current = false;
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => void runAppUpdateCheck(true), 1500);
+    return () => window.clearTimeout(timer);
+  }, [runAppUpdateCheck]);
 
   useEffect(() => {
     if (!sheet) return;
@@ -465,6 +589,61 @@ export default function App() {
     });
   };
 
+  const installFromMarket = async (name: string) => {
+    showToast("正在安装…");
+    try {
+      setData(await marketInstall(name));
+      setLoadError(null);
+      showToast(`已安装 ${name}，并链接到可用 Agent`);
+      return true;
+    } catch (error) {
+      showToast(String(error));
+      return false;
+    }
+  };
+
+  const publishToMarket = (name: string) => {
+    setSheet({
+      title: `发布 ${name} 到技能市场？`,
+      desc: "技能文件会提交到市场仓库的新分支并创建 Pull Request，合并后其他人即可在「技能市场」安装。",
+      warn: "需要 GitHub 访问令牌（复用「同步」页保存在凭据管理器里的凭据，需 repo 权限）。符号链接与 .skill-source.json 不会上传。",
+      confirmLabel: "创建 PR",
+      onConfirm: async () => {
+        showToast("正在创建 PR…");
+        try {
+          const url = await marketPublish(name);
+          showToast("已创建 PR");
+          try {
+            await openUrl(url);
+          } catch {
+            showToast(`PR：${url}`);
+          }
+        } catch (error) {
+          showToast(String(error));
+        }
+      },
+    });
+  };
+
+  const editMarketRepo = () => {
+    setSheetInput(marketRepo);
+    setSheet({
+      title: "设置市场仓库",
+      desc: "输入 GitHub 仓库地址（owner/repo 或完整链接）。市场索引 index.json 位于该仓库 main 分支。",
+      inputPlaceholder: "owner/repo 或 https://github.com/owner/repo",
+      confirmLabel: "保存",
+      onConfirm: async (input) => {
+        try {
+          const url = await saveMarketRepo(input);
+          setMarketRepo(url);
+          showToast("市场仓库已更新");
+        } catch (error) {
+          showToast(String(error));
+        }
+      },
+    });
+  };
+
   const archiveCurrent = (name: string) => {
     const skill = data?.skills.find((item) => item.name === name);
     const copies = data?.agents.filter((agent) => skill?.agents[agent.id] === "copy") ?? [];
@@ -564,6 +743,7 @@ export default function App() {
           onCheckUpdates={() => void checkAllUpdates()}
           onUpdate={() => updateNow(current.name)}
           onAttachSource={() => attachSourceNow(current.name)}
+          onPublish={() => publishToMarket(current.name)}
         />
       ) : (
         <Library
@@ -590,6 +770,9 @@ export default function App() {
         />
       );
     }
+    if (view === "market") {
+      return <MarketView data={data} onInstall={installFromMarket} />;
+    }
     if (view === "targets") {
       return (
         <Targets data={data} onOpenAgent={openAgent} onRemoveOrphans={removeOrphanLinks} />
@@ -612,11 +795,17 @@ export default function App() {
         autoSync={autoSync}
         onChangeAutoSync={changeAutoSync}
         onChangeRoot={() => void changeRoot()}
+        marketRepo={marketRepo}
+        onChangeMarketRepo={editMarketRepo}
         onTheme={(next) => {
           setTheme(next);
           applyTheme(next);
         }}
         onToast={showToast}
+        appVersion={appVersion}
+        appUpdate={appUpdate}
+        onCheckAppUpdate={() => void runAppUpdateCheck()}
+        onInstallAppUpdate={() => void installAppUpdate()}
       />
     );
   };
@@ -652,6 +841,9 @@ export default function App() {
               )}
               {item.id === "sync" && !sync?.remote && (
                 <span className="ndot" title="未连接远端" />
+              )}
+              {item.id === "settings" && appUpdate.status === "available" && (
+                <span className="ndot update" title={`发现新版本 v${appUpdate.version}`} />
               )}
             </button>
           ))}

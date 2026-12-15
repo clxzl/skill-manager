@@ -319,6 +319,24 @@ fn credential_saved(url: &str) -> bool {
     })
 }
 
+/// 从系统凭据管理器读取 github.com 的访问令牌，用于市场发布 API
+pub(crate) fn github_token() -> Result<String, AppError> {
+    let out = credential("fill", "https://github.com", "", None).map_err(|_| {
+        AppError::Msg("未找到 GitHub 令牌，请先在「同步」页连接 GitHub 仓库并保存访问令牌".into())
+    })?;
+    let token = out
+        .lines()
+        .find_map(|line| line.strip_prefix("password="))
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default();
+    if token.is_empty() {
+        return Err(AppError::Msg(
+            "未找到 GitHub 令牌，请先在「同步」页连接 GitHub 仓库并保存访问令牌（需 repo 权限）".into(),
+        ));
+    }
+    Ok(token)
+}
+
 /// 连接远端：初始化仓库、保存凭据、拉取远端分支；返回 HTTPS 凭据是否可用
 pub fn connect(root: &Path, remote: &str, username: &str, token: &str) -> Result<bool, AppError> {
     validate_remote(remote)?;

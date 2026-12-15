@@ -1,5 +1,8 @@
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { check as checkUpdater } from "@tauri-apps/plugin-updater";
 
 export type Status = "link" | "copy" | "source" | "none";
 
@@ -30,6 +33,26 @@ export interface SkillInfo extends SkillOrganization {
   agents: Record<string, Status>;
   source: SkillSource | null;
   directoryLink: boolean;
+}
+
+export interface SkillEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+  modified: number;
+}
+
+export interface SkillDirListing {
+  entries: SkillEntry[];
+  truncated: boolean;
+}
+
+export interface SkillFileContent {
+  path: string;
+  size: number;
+  content: string;
+  truncated: boolean;
 }
 
 export interface SkillUpdate {
@@ -67,6 +90,20 @@ export interface ScanResult {
   archived: SkillInfo[];
   orphans: OrphanLink[];
   strays: StraySkill[];
+}
+
+export interface MarketSkill {
+  name: string;
+  description: string;
+  category: string;
+  author: string;
+  skillMd: string;
+  files: string[];
+}
+
+export interface MarketCatalog {
+  repo: string;
+  skills: MarketSkill[];
 }
 
 export interface SyncCommit {
@@ -118,6 +155,10 @@ export const updateSkill = (skill: string) =>
   invoke<ScanResult>("update_skill", { skill });
 export const attachSource = (skill: string, source: string) =>
   invoke<ScanResult>("attach_source", { skill, source });
+export const listSkillDir = (skill: string, dir?: string) =>
+  invoke<SkillDirListing>("list_skill_dir", { skill, dir: dir ?? null });
+export const readSkillFile = (skill: string, path: string) =>
+  invoke<SkillFileContent>("read_skill_file", { skill, path });
 export const revealSkill = (skill: string) =>
   invoke<void>("reveal_skill", { skill });
 export const revealAgent = (agent: string) =>
@@ -126,8 +167,17 @@ export const syncStatus = () => invoke<SyncStatus>("sync_status");
 export const connectRemote = (remote: string, username: string, token: string) =>
   invoke<SyncStatus>("connect_remote", { remote, username, token });
 export const syncNow = () => invoke<SyncStatus>("sync_now");
+export const marketCatalog = () => invoke<MarketCatalog>("market_catalog");
+export const getMarketRepo = () => invoke<string>("get_market_repo");
+export const setMarketRepo = (repo: string) => invoke<string>("set_market_repo", { repo });
+export const marketInstall = (skill: string) => invoke<ScanResult>("market_install", { skill });
+export const marketPublish = (skill: string) => invoke<string>("market_publish", { skill });
 export const autostartEnabled = () => isEnabled();
 export const setAutostart = (on: boolean) => (on ? enable() : disable());
+export const currentAppVersion = () => getVersion();
+export const checkAppUpdate = () => checkUpdater({ timeout: 15000 });
+export const relaunchApp = () => relaunch();
+export type { Update as AppUpdateHandle } from "@tauri-apps/plugin-updater";
 
 export function formatSize(bytes: number): string {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;

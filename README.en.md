@@ -17,6 +17,7 @@ Built with Tauri 2, React 19, TypeScript, and Rust.
 - **Install from a repository**: accepts `skill@owner/repo`, `owner/repo`, `https://github.com/owner/repo`, and `file://` URLs. Detects either a root `SKILL.md` or `skills/*/SKILL.md`, installs from a shallow clone, and never copies `.git`.
 - **Git sync**: commits local changes, fetches and rebases onto the remote branch, then pushes. On conflict, the sync stops and lists the conflicting files for manual resolution. Force push is never used.
 - **Auto-sync**: optional background sync every 5/10/30/60 minutes (off by default), configured in Settings. Keeps running on schedule while the window is hidden to the tray.
+- **In-app updates**: checks GitHub Releases silently at startup and only notifies you. In **Settings › Software Update** you can check manually, read release notes, and download and install an update; the app restarts when installation finishes.
 - **Credential safety**: access tokens are written only to Windows Credential Manager, never to the config file or logs.
 
 ## Download
@@ -76,6 +77,17 @@ cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
 ```
 
 The first `pnpm tauri build` downloads the NSIS/WiX bundling tools automatically.
+
+### Publishing releases and in-app updates
+
+1. When packaging a release, update the version in `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`.
+2. Commit the change and push a `v*` tag (for example, `git tag v0.3.0 && git push origin v0.3.0`).
+3. The GitHub Actions `Release` workflow builds the Windows installers, signs them, publishes the GitHub Release, and uploads `latest.json`.
+4. The app checks `https://github.com/clxzl/skill-manager/releases/latest/download/latest.json` and verifies installer signatures with `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`.
+
+Before using automated releases, add `TAURI_SIGNING_PRIVATE_KEY` to the repository's GitHub Actions secrets with the contents of the Tauri updater signing private key (for example `~/.tauri/skill-manager.key`, never commit it). Add `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` as well if the key has a password.
+
+Local builds and overwrite installs can still run `pnpm tauri build` without a signing key; updater artifacts are enabled only by the release workflow via `src-tauri/tauri.updater.conf.json`.
 
 ## Data and security
 

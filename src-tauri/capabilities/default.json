@@ -8,6 +8,9 @@
     "core:window:allow-set-theme",
     "opener:default",
     "dialog:default",
-    "autostart:default"
+    "autostart:default",
+    "updater:default",
+    "process:allow-restart",
+    "core:app:allow-version"
   ]
 }

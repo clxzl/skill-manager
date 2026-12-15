@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Skill Manager",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "identifier": "com.skillmanager.desktop",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -35,5 +35,16 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENGNjVENkZGOTVCNDBDRTIKUldUaURMU1YvOVpsejVrS1djVVBSVWlLQ0trVG51ODRiclROTHZKaGU2WGdTV3VnVHNpMTl4RE0K",
+      "endpoints": [
+        "https://github.com/clxzl/skill-manager/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

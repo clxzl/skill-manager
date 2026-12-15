@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
 
@@ -372,13 +373,16 @@ fn central_index(root: &Path) -> HashMap<String, PathBuf> {
         .collect()
 }
 
+pub(crate) fn valid_name(name: &str) -> bool {
+    Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
+        && !name.contains(['/', '\\', ':'])
+        && !name.ends_with(['.', ' '])
+        && !name.eq_ignore_ascii_case(".git")
+        && !name.contains('\0')
+}
+
 fn entry_path(base: &Path, name: &str) -> Result<PathBuf, AppError> {
-    if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name))
-        || name.contains(['/', '\\', ':'])
-        || name.ends_with(['.', ' '])
-        || name.eq_ignore_ascii_case(".git")
-        || name.contains('\0')
-    {
+    if !valid_name(name) {
         return Err(AppError::Msg("无效的技能名".into()));
     }
     let canon_base = fs::canonicalize(base)
@@ -420,6 +424,177 @@ fn is_directory_link(kind: fs::FileType) -> bool {
 
 pub fn skill_dir(root: &Path, name: &str) -> Result<PathBuf, AppError> {
     child_dir(root, name)
+}
+
+const MAX_DIR_ENTRIES: usize = 2000;
+const MAX_PREVIEW_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillDirListing {
+    pub entries: Vec<SkillEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillFileContent {
+    pub path: String,
+    pub size: u64,
+    pub content: String,
+    pub truncated: bool,
+}
+
+/// 列出技能内某个目录的直接子项，不跟随符号链接。
+pub fn list_skill_dir(
+    root: &Path,
+    skill: &str,
+    dir: Option<&str>,
+) -> Result<SkillDirListing, AppError> {
+    let base = skill_dir(root, skill)?;
+    let target = match dir {
+        Some(path) if !path.is_empty() => resolve_skill_path(&base, path)?,
+        _ => base.clone(),
+    };
+    if !target.is_dir() {
+        return Err(AppError::Msg("不是目录".into()));
+    }
+    let entries = fs::read_dir(&target).map_err(|_| AppError::Msg("无法读取目录".into()))?;
+    let mut items = Vec::new();
+    let mut truncated = false;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || entry.file_name() == upstream::SOURCE_FILE {
+            continue;
+        }
+        if !ft.is_dir() && !ft.is_file() {
+            continue;
+        }
+        if items.len() >= MAX_DIR_ENTRIES {
+            truncated = true;
+            break;
+        }
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(&base)
+            .unwrap_or(&path)
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        let md = entry.metadata().ok();
+        let size = if ft.is_file() {
+            md.as_ref().map(|m| m.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        let modified = md
+            .and_then(|m| m.modified().ok())
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|since| since.as_secs() as i64)
+            .unwrap_or(0);
+        items.push(SkillEntry {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            path: rel,
+            is_dir: ft.is_dir(),
+            size,
+            modified,
+        });
+    }
+    items.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(SkillDirListing {
+        entries: items,
+        truncated,
+    })
+}
+
+fn resolve_skill_path(base: &Path, path: &str) -> Result<PathBuf, AppError> {
+    if path.contains('\0') {
+        return Err(AppError::Msg("无效的文件路径".into()));
+    }
+    let mut rel = PathBuf::new();
+    for component in Path::new(path).components() {
+        match component {
+            Component::Normal(part) => rel.push(part),
+            _ => return Err(AppError::Msg("无效的文件路径".into())),
+        }
+    }
+    let mut current = base.to_path_buf();
+    for part in rel.iter() {
+        current.push(part);
+        let meta = fs::symlink_metadata(&current)
+            .map_err(|_| AppError::Msg(format!("文件不存在：{path}")))?;
+        if meta.file_type().is_symlink() {
+            return Err(AppError::Msg("不读取符号链接".into()));
+        }
+    }
+    let target = fs::canonicalize(&current)
+        .map_err(|_| AppError::Msg(format!("文件不存在：{path}")))?;
+    if !target.starts_with(base) {
+        return Err(AppError::Msg("文件路径越界".into()));
+    }
+    Ok(target)
+}
+
+/// 读取技能内单个文本文件；过大时截断预览，二进制文件返回错误。
+pub fn read_skill_file(
+    root: &Path,
+    skill: &str,
+    path: &str,
+) -> Result<SkillFileContent, AppError> {
+    if path.is_empty() {
+        return Err(AppError::Msg("无效的文件路径".into()));
+    }
+    let base = skill_dir(root, skill)?;
+    let target = resolve_skill_path(&base, path)?;
+    let meta = fs::metadata(&target)?;
+    if !meta.is_file() {
+        return Err(AppError::Msg(format!("不是文件：{path}")));
+    }
+    let size = meta.len();
+    let mut bytes = Vec::new();
+    fs::File::open(&target)?
+        .take((MAX_PREVIEW_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    let truncated = bytes.len() > MAX_PREVIEW_BYTES;
+    if truncated {
+        bytes.truncate(MAX_PREVIEW_BYTES);
+    }
+    if bytes.contains(&0) {
+        return Err(AppError::Msg("这是二进制文件，无法以文本方式预览".into()));
+    }
+    let content = match std::str::from_utf8(&bytes) {
+        Ok(text) => text.to_owned(),
+        Err(error) if truncated && error.error_len().is_none() => {
+            let valid = error.valid_up_to();
+            String::from_utf8_lossy(&bytes[..valid]).into_owned()
+        }
+        Err(_) => return Err(AppError::Msg("文件不是 UTF-8 文本，无法预览".into())),
+    };
+    let content = content.trim_start_matches('\u{feff}').to_owned();
+    Ok(SkillFileContent {
+        path: path.to_owned(),
+        size,
+        content,
+        truncated,
+    })
 }
 
 fn find_agent(root: &Path, home: &Path, id: &str) -> Result<AgentInfo, AppError> {
@@ -903,6 +1078,66 @@ mod tests {
         fs::create_dir_all(&old).unwrap();
         make_link(&fs::canonicalize(&old).unwrap(), &claude.join("gone")).unwrap();
         tmp
+    }
+
+    #[test]
+    fn list_and_read_skill_files_without_following_links() {
+        let tmp = setup();
+        let root = tmp.path().join(".agents/skills");
+        let skill = root.join("alpha");
+        fs::create_dir_all(skill.join("ref")).unwrap();
+        fs::write(skill.join("ref/guide.md"), "guide").unwrap();
+        fs::write(skill.join("run.sh"), "#!/bin/sh\necho hi\n").unwrap();
+        fs::write(
+            skill.join(upstream::SOURCE_FILE),
+            r#"{"repo":"x"}"#,
+        )
+        .unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+        make_link(&fs::canonicalize(&outside).unwrap(), &skill.join("ext")).unwrap();
+
+        let list = list_skill_dir(&root, "alpha", None).unwrap();
+        assert!(!list.truncated);
+        let names: Vec<_> = list.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["ref", "run.sh", "SKILL.md"]);
+        assert!(list.entries[0].is_dir);
+        assert_eq!(
+            list.entries[2].size,
+            fs::metadata(skill.join("SKILL.md")).unwrap().len()
+        );
+        let nested = list_skill_dir(&root, "alpha", Some("ref")).unwrap();
+        assert_eq!(nested.entries.len(), 1);
+        assert_eq!(nested.entries[0].path, "ref/guide.md");
+        assert!(list_skill_dir(&root, "alpha", Some("run.sh")).is_err());
+        assert!(list_skill_dir(&root, "alpha", Some("ext")).is_err());
+
+        let read = read_skill_file(&root, "alpha", "ref/guide.md").unwrap();
+        assert_eq!(read.content, "guide");
+        assert_eq!(read.size, 5);
+        assert!(!read.truncated);
+
+        assert!(read_skill_file(&root, "alpha", "ext/secret.txt").is_err());
+        assert!(read_skill_file(&root, "alpha", "../beta/SKILL.md").is_err());
+        assert!(read_skill_file(&root, "alpha", "/etc/passwd").is_err());
+        assert!(read_skill_file(&root, "alpha", "ref").is_err());
+        assert!(read_skill_file(&root, "alpha", "nope.txt").is_err());
+    }
+
+    #[test]
+    fn read_skill_file_rejects_binary_and_truncates_large_text() {
+        let tmp = setup();
+        let root = tmp.path().join(".agents/skills");
+        let skill = root.join("alpha");
+        fs::write(skill.join("bin.dat"), [0u8, 1, 2]).unwrap();
+        assert!(read_skill_file(&root, "alpha", "bin.dat").is_err());
+        let large = "a".repeat(MAX_PREVIEW_BYTES + 10);
+        fs::write(skill.join("large.txt"), &large).unwrap();
+        let read = read_skill_file(&root, "alpha", "large.txt").unwrap();
+        assert!(read.truncated);
+        assert_eq!(read.content.len(), MAX_PREVIEW_BYTES);
+        assert_eq!(read.size, large.len() as u64);
     }
 
     #[test]

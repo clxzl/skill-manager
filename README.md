@@ -17,6 +17,7 @@
 - **从仓库安装**：支持 `技能名@owner/repo`、`owner/repo`、`https://github.com/owner/repo` 和 `file://` 地址；自动识别仓库根目录的 `SKILL.md` 或 `skills/*/SKILL.md`，浅克隆安装且不复制 `.git`。
 - **Git 同步**：提交本地变更、拉取远端并 rebase、再推送；冲突时中止本次同步并列出冲突文件，交给用户处理，从不强制推送。
 - **自动同步**：在设置中开启后按 5/10/30/60 分钟间隔后台同步（默认关闭），窗口隐藏到托盘后仍按时运行。
+- **在线升级**：启动时静默检查 GitHub Releases，有新版本只提示不自动安装；在「设置 › 软件更新」中可手动检查、查看更新说明并下载安装，完成后自动重启。
 - **凭据安全**：访问令牌只写入 Windows 凭据管理器，不保存到配置文件，也不会出现在日志中。
 
 ## 下载安装
@@ -76,6 +77,20 @@ cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
 ```
 
 `pnpm tauri build` 首次运行会自动下载 NSIS/WiX 打包工具。
+
+### 发布新版本与在线升级
+
+1. 发布版本包时同步更新 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 中的版本号。
+2. 提交改动后创建并推送 `v*` 标签（例如 `git tag v0.3.0 && git push origin v0.3.0`）。
+3. GitHub Actions 的 `Release` 工作流会构建 Windows 安装包、签名并发布 Release，同时上传 `latest.json`。
+4. 应用从 `https://github.com/clxzl/skill-manager/releases/latest/download/latest.json` 检查更新，安装包签名使用 `tauri.conf.json` 中的 `plugins.updater.pubkey` 校验。
+
+首次使用自动发布前，需要在 GitHub 仓库的 Secrets 中配置：
+
+- `TAURI_SIGNING_PRIVATE_KEY`：Tauri 升级签名私钥的内容（本机由 `pnpm tauri signer generate` 生成，例如 `~/.tauri/skill-manager.key`，请勿提交到仓库）。
+- 如果私钥设置了口令，再配置 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。
+
+本地调试或覆盖安装仍可直接执行 `pnpm tauri build`，不需要签名私钥；只有发布工作流会启用 `createUpdaterArtifacts`。
 
 ## 数据与安全
 

@@ -1,20 +1,43 @@
-import { useEffect, useState, type CSSProperties, type FormEvent } from "react";
+import {
+  Fragment,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import {
   autostartEnabled,
   formatDate,
   formatHome,
   formatSize,
+  listSkillDir,
+  marketCatalog,
+  readSkillFile,
   setAutostart,
   skillColor,
   skillGlyph,
   type AgentInfo,
+  type MarketCatalog,
+  type MarketSkill,
   type ScanResult,
+  type SkillDirListing,
+  type SkillEntry,
+  type SkillFileContent,
   type SkillInfo,
   type SkillUpdate,
   type Status,
   type SyncStatus,
 } from "./api";
 import { Icon, type IconName } from "./icons";
+import {
+  highlightLines,
+  highlightTokens,
+  languageFromFileName,
+  type CodeToken,
+} from "./highlight";
 import { AUTO_SYNC_INTERVALS, type AutoSyncSetting } from "./autoSync";
 import type { Theme } from "./theme";
 import claudeIcon from "./assets/agents/claude.svg";
@@ -62,7 +85,16 @@ const THEMES: { value: Theme; label: string }[] = [
   { value: "dark", label: "深色" },
 ];
 
-function SkillIcon({ skill, index, big }: { skill: SkillInfo; index: number; big?: boolean }) {
+export type AppUpdateState =
+  | { status: "idle" }
+  | { status: "checking" }
+  | { status: "latest"; checkedAt: number }
+  | { status: "available"; version: string; date?: string; body?: string }
+  | { status: "downloading"; version: string; downloaded: number; total: number | null }
+  | { status: "installing"; version: string }
+  | { status: "error"; message: string };
+
+function SkillIcon({ skill, index, big }: { skill: { name: string }; index: number; big?: boolean }) {
   const style = { "--c": skillColor(index) } as CSSProperties;
   return (
     <span className={big ? "dicon" : "sicon"} style={style}>
@@ -83,9 +115,6 @@ function countByStatus(data: ScanResult) {
   }
   return { links, copies, orphans: data.orphans.length };
 }
-
-const compactCount = (value: number) =>
-  value >= 1000 ? `${(value / 1000).toFixed(1)}k` : String(value);
 
 const totalFiles = (data: ScanResult) =>
   data.skills.reduce((sum, skill) => sum + skill.files, 0);
@@ -141,6 +170,8 @@ export function Library({
   onUpdate: (name: string) => void;
 }) {
   const [refreshing, setRefreshing] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
   const totals = countByStatus(data);
   const copiesBySkill = data.skills
     .filter((skill) => Object.values(skill.agents).includes("copy"))
@@ -148,6 +179,27 @@ export function Library({
   const categories = [...new Set(data.skills.map(skill => skill.category).filter(Boolean))].sort();
   const categoryFilter = filters.category.startsWith("category:") && !categories.includes(filters.category.slice(9))
     ? "*" : filters.category;
+  const categoryOptions = [
+    { value: "*", label: "全部分类" },
+    { value: "", label: "未分类" },
+    ...categories.map(name => ({ value: "category:" + name, label: name })),
+  ];
+  const categoryLabel = categoryOptions.find(option => option.value === categoryFilter)?.label ?? "全部分类";
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDown = (event: MouseEvent) => {
+      if (!menuRef.current?.contains(event.target as Node)) setMenuOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen]);
   const filtered = data.skills.filter((skill) =>
     skill.name.toLowerCase().includes(filters.query.trim().toLowerCase())
     && (!filters.favorites || skill.favorite)
@@ -238,12 +290,38 @@ export function Library({
               <button className={filters.favorites ? "on" : ""} aria-pressed={filters.favorites}
                 onClick={() => onFilters({ ...filters, favorites: true })}>我的收藏</button>
             </div>
-            <select className="category-filter" aria-label="筛选分类" value={categoryFilter}
-              onChange={event => onFilters({ ...filters, category: event.target.value })}>
-              <option value="*">全部分类</option>
-              <option value="">未分类</option>
-              {categories.map(name => <option key={name} value={"category:" + name}>{name}</option>)}
-            </select>
+            <div className="filter-menu" ref={menuRef}>
+              <button
+                type="button"
+                className="filter-trigger"
+                aria-haspopup="listbox"
+                aria-expanded={menuOpen}
+                onClick={() => setMenuOpen(open => !open)}
+              >
+                <span className="label">{categoryLabel}</span>
+                <Icon name="chevdown" />
+              </button>
+              {menuOpen && (
+                <div className="filter-pop" role="listbox" aria-label="筛选分类">
+                  {categoryOptions.map(option => (
+                    <button
+                      key={option.value || "none"}
+                      type="button"
+                      role="option"
+                      aria-selected={categoryFilter === option.value}
+                      className={categoryFilter === option.value ? "on" : undefined}
+                      onClick={() => {
+                        onFilters({ ...filters, category: option.value });
+                        setMenuOpen(false);
+                      }}
+                    >
+                      <span>{option.label}</span>
+                      {categoryFilter === option.value && <Icon name="check" />}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
             <span className="count">{filtered.length} 个</span>
           </div>
           <span className="gh-tools">
@@ -372,7 +450,8 @@ export function Library({
                       {Object.values(skill.agents).includes("source") && <span className="none">源目录</span>}
                       {Object.values(skill.agents).every(status => status === "none") && <span className="none">未安装</span>}
                     </span>
-                    <button className="category-chip" title={`设置 ${skill.name} 的分类`}
+                    <button className="category-chip" data-set={skill.category ? "true" : "false"}
+                      title={`设置 ${skill.name} 的分类`}
                       aria-label={`设置 ${skill.name} 的分类`}
                       onClick={event => { event.stopPropagation(); onCategory(skill); }}>
                       {skill.category || "设置分类"}
@@ -400,6 +479,732 @@ export function Library({
   );
 }
 
+function fileBadge(name: string): string {
+  const ext = name.includes(".") ? name.split(".").pop() ?? "" : "";
+  return ext.slice(0, 3).toUpperCase() || "·";
+}
+
+function formatModified(unix: number): string {
+  if (!unix) return "—";
+  const date = new Date(unix * 1000);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function FolderNode({
+  skill,
+  path,
+  name,
+  depth,
+  current,
+  onOpen,
+  defaultExpanded,
+}: {
+  skill: string;
+  path: string;
+  name: string;
+  depth: number;
+  current: string;
+  onOpen: (path: string) => void;
+  defaultExpanded?: boolean;
+}) {
+  const [expanded, setExpanded] = useState(Boolean(defaultExpanded));
+  const [children, setChildren] = useState<SkillEntry[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!expanded || children) return;
+    let active = true;
+    listSkillDir(skill, path || undefined)
+      .then((listing) => {
+        if (active) setChildren(listing.entries.filter((entry) => entry.isDir));
+      })
+      .catch((reason) => {
+        if (active) setError(String(reason));
+      });
+    return () => {
+      active = false;
+    };
+  }, [expanded, children, skill, path]);
+
+  const indent = 6 + depth * 14;
+  return (
+    <div>
+      <div className={`tree-row ${current === path ? "active" : ""}`} style={{ paddingLeft: indent }}>
+        <button
+          className="tree-toggle"
+          aria-label={expanded ? "折叠文件夹" : "展开文件夹"}
+          aria-expanded={expanded}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          <Icon name={expanded ? "chevdown" : "chev"} />
+        </button>
+        <button className="tree-label" onClick={() => onOpen(path)} title={path || name}>
+          <Icon name="folder" />
+          <span>{name}</span>
+        </button>
+      </div>
+      {expanded && (
+        <>
+          {children?.map((child) => (
+            <FolderNode
+              key={child.path}
+              skill={skill}
+              path={child.path}
+              name={child.name}
+              depth={depth + 1}
+              current={current}
+              onOpen={onOpen}
+            />
+          ))}
+          {!children && !error && (
+            <div className="tree-note" style={{ paddingLeft: indent + 18 }}>
+              加载中…
+            </div>
+          )}
+          {error && (
+            <div className="tree-note" style={{ paddingLeft: indent + 18 }}>
+              {error}
+            </div>
+          )}
+          {children?.length === 0 && (
+            <div className="tree-note" style={{ paddingLeft: indent + 18 }}>
+              没有子文件夹
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+function renderInline(text: string, keyPrefix = "i"): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^)]+\))/g;
+  let last = 0;
+  let key = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text))) {
+    if (match.index > last) nodes.push(text.slice(last, match.index));
+    const token = match[0];
+    if (token.startsWith("`")) {
+      nodes.push(<code key={`${keyPrefix}-${key++}`}>{token.slice(1, -1)}</code>);
+    } else if (token.startsWith("**")) {
+      nodes.push(<strong key={`${keyPrefix}-${key++}`}>{token.slice(2, -2)}</strong>);
+    } else {
+      const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token);
+      if (link) {
+        nodes.push(
+          <a key={`${keyPrefix}-${key++}`} href={link[2]} target="_blank" rel="noreferrer">
+            {link[1]}
+          </a>,
+        );
+      } else {
+        nodes.push(token);
+      }
+    }
+    last = match.index + token.length;
+  }
+  if (last < text.length) nodes.push(text.slice(last));
+  return nodes;
+}
+
+function expandedIndent(whitespace: string): number {
+  let width = 0;
+  for (const char of whitespace) width += char === "\t" ? 4 : 1;
+  return width;
+}
+
+function parseList(
+  lines: string[],
+  start: number,
+  baseIndent: number,
+  ordered: boolean,
+): { node: ReactNode; next: number } {
+  const itemPattern = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+  const items: { content: string; children: ReactNode }[] = [];
+  let i = start;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      const next = lines[i + 1];
+      if (next !== undefined) {
+        const nextMatch = itemPattern.exec(next);
+        if (nextMatch && expandedIndent(nextMatch[1]) >= baseIndent) {
+          i++;
+          continue;
+        }
+      }
+      break;
+    }
+    const match = itemPattern.exec(line);
+    if (!match) {
+      if (items.length > 0 && /^\s+/.test(line)) {
+        items[items.length - 1].content += ` ${line.trim()}`;
+        i++;
+        continue;
+      }
+      break;
+    }
+    const indent = expandedIndent(match[1]);
+    const itemOrdered = /\d/.test(match[2]);
+    if (indent < baseIndent) break;
+    if (indent === baseIndent && itemOrdered !== ordered) break;
+    if (indent > baseIndent) {
+      if (items.length === 0) break;
+      const nested = parseList(lines, i, indent, itemOrdered);
+      items[items.length - 1].children = nested.node;
+      i = nested.next;
+      continue;
+    }
+    items.push({ content: match[3], children: null });
+    i++;
+  }
+  const List = ordered ? "ol" : "ul";
+  return {
+    node: (
+      <List>
+        {items.map((item, index) => (
+          <li key={index}>
+            {renderInline(item.content, `li${index}`)}
+            {item.children}
+          </li>
+        ))}
+      </List>
+    ),
+    next: i,
+  };
+}
+
+function parseTableRow(line: string): string[] {
+  let row = line.trim();
+  if (row.startsWith("|")) row = row.slice(1);
+  if (row.endsWith("|")) row = row.slice(0, -1);
+  return row.split("|").map((cell) => cell.trim());
+}
+
+function Markdown({ source }: { source: string }) {
+  const lines = source.replace(/\r\n/g, "\n").split("\n");
+  const blocks: ReactNode[] = [];
+  let i = 0;
+  let key = 0;
+  const itemPattern = /^(\s*)([-*+]|\d+[.)])\s+/;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+    const fence = /^(```|~~~)\s*(\S*)/.exec(line.trim());
+    if (fence) {
+      const marker = fence[1];
+      const lang = fence[2];
+      const code: string[] = [];
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith(marker)) {
+        code.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      blocks.push(
+        <div className="md-code" key={key++}>
+          {lang && <span className="md-code-lang">{lang}</span>}
+          <pre>
+            <code>
+              <TokenText tokens={highlightTokens(code.join("\n"), lang)} />
+            </code>
+          </pre>
+        </div>,
+      );
+      continue;
+    }
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    if (heading) {
+      const level = heading[1].length;
+      const content = renderInline(heading[2].replace(/\s+#+\s*$/, ""), `h${key}`);
+      if (level === 1) blocks.push(<h1 key={key++}>{content}</h1>);
+      else if (level === 2) blocks.push(<h2 key={key++}>{content}</h2>);
+      else if (level === 3) blocks.push(<h3 key={key++}>{content}</h3>);
+      else if (level === 4) blocks.push(<h4 key={key++}>{content}</h4>);
+      else blocks.push(<h5 key={key++}>{content}</h5>);
+      i++;
+      continue;
+    }
+    if (/^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/.test(line)) {
+      blocks.push(<hr key={key++} />);
+      i++;
+      continue;
+    }
+    if (line.includes("|") && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
+      const head = parseTableRow(line);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
+        rows.push(parseTableRow(lines[i]));
+        i++;
+      }
+      blocks.push(
+        <div className="md-table-wrap" key={key++}>
+          <table>
+            <thead>
+              <tr>
+                {head.map((cell, index) => (
+                  <th key={index}>{renderInline(cell, `th${index}`)}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row, rowIndex) => (
+                <tr key={rowIndex}>
+                  {row.map((cell, cellIndex) => (
+                    <td key={cellIndex}>{renderInline(cell, `td${rowIndex}-${cellIndex}`)}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      continue;
+    }
+    if (/^\s*>/.test(line)) {
+      const quote: string[] = [];
+      while (i < lines.length && /^\s*>/.test(lines[i])) {
+        quote.push(lines[i].replace(/^\s*>\s?/, ""));
+        i++;
+      }
+      blocks.push(
+        <blockquote key={key++}>{renderInline(quote.join(" "), `q${key}`)}</blockquote>,
+      );
+      continue;
+    }
+    if (itemPattern.test(line)) {
+      const match = itemPattern.exec(line)!;
+      const ordered = /\d/.test(match[2]);
+      const indent = expandedIndent(match[1]);
+      const list = parseList(lines, i, indent, ordered);
+      blocks.push(<Fragment key={key++}>{list.node}</Fragment>);
+      i = list.next;
+      continue;
+    }
+    const paragraph: string[] = [line.trim()];
+    i++;
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^(#{1,6})\s+/.test(lines[i]) &&
+      !/^\s*(```|~~~)/.test(lines[i]) &&
+      !/^\s*>/.test(lines[i]) &&
+      !itemPattern.test(lines[i]) &&
+      !/^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/.test(lines[i])
+    ) {
+      paragraph.push(lines[i].trim());
+      i++;
+    }
+    blocks.push(<p key={key++}>{renderInline(paragraph.join(" "), `p${key}`)}</p>);
+  }
+  return <div className="md-body">{blocks}</div>;
+}
+
+function TokenText({ tokens }: { tokens: CodeToken[] }) {
+  return (
+    <>
+      {tokens.map((token, index) =>
+        token.kind === "plain" ? (
+          <Fragment key={index}>{token.text}</Fragment>
+        ) : (
+          <span key={index} className={`tok-${token.kind}`}>
+            {token.text}
+          </span>
+        ),
+      )}
+    </>
+  );
+}
+
+function CodeView({ source, fileName }: { source: string; fileName: string }) {
+  const text = source;
+  const language = languageFromFileName(fileName);
+  const lineCount = useMemo(() => text.split("\n").length, [text]);
+  const highlighted = useMemo(() => {
+    if (!text || text.length > 200_000 || lineCount > 4000) return null;
+    return highlightLines(text, language);
+  }, [text, language, lineCount]);
+  if (!highlighted) {
+    return <pre className="code-plain">{text || "（空文件）"}</pre>;
+  }
+  return (
+    <div className="code-view">
+      <div className="code-lines">
+        {highlighted.map((tokens, index) => (
+          <div className="code-line" key={index}>
+            <span className="ln">{index + 1}</span>
+            <code className="lc">
+              {tokens.length === 0 ? " " : <TokenText tokens={tokens} />}
+            </code>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function parseDelimited(source: string, delimiter: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let quoted = false;
+  for (let i = 0; i < source.length; i++) {
+    const char = source[i];
+    if (quoted) {
+      if (char === '"') {
+        if (source[i + 1] === '"') {
+          cell += '"';
+          i++;
+        } else {
+          quoted = false;
+        }
+      } else {
+        cell += char;
+      }
+    } else if (char === '"') {
+      quoted = true;
+    } else if (char === delimiter) {
+      row.push(cell);
+      cell = "";
+    } else if (char === "\n") {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = "";
+    } else if (char !== "\r") {
+      cell += char;
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    rows.push(row);
+  }
+  return rows.filter((items) => items.some((item) => item.trim() !== ""));
+}
+
+function CsvView({ source, delimiter }: { source: string; delimiter: string }) {
+  const all = useMemo(() => parseDelimited(source, delimiter), [source, delimiter]);
+  const rows = all.slice(0, 1000);
+  if (rows.length === 0) {
+    return <p className="explorer-empty">（空文件）</p>;
+  }
+  const [head, ...body] = rows;
+  return (
+    <div>
+      <div className="csv-wrap">
+        <table className="csv-table">
+          <thead>
+            <tr>
+              {head.map((cell, index) => (
+                <th key={index}>{cell}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {body.map((row, rowIndex) => (
+              <tr key={rowIndex}>
+                {head.map((_, cellIndex) => (
+                  <td key={cellIndex}>{row[cellIndex] ?? ""}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {all.length > 1000 && <p className="csv-note">共 {all.length} 行，仅显示前 1000 行。</p>}
+    </div>
+  );
+}
+
+function fileViewerKind(name: string): "markdown" | "csv" | "tsv" | "code" {
+  const lower = name.toLowerCase();
+  if (/\.(md|markdown|mdx)$/.test(lower)) return "markdown";
+  if (lower.endsWith(".csv")) return "csv";
+  if (lower.endsWith(".tsv")) return "tsv";
+  return "code";
+}
+
+function FileExplorer({
+  skill,
+  initialFile,
+  onClose,
+}: {
+  skill: string;
+  initialFile?: string;
+  onClose: () => void;
+}) {
+  const initialDir =
+    initialFile && initialFile.includes("/")
+      ? initialFile.slice(0, initialFile.lastIndexOf("/"))
+      : "";
+  const [current, setCurrent] = useState(initialDir);
+  const [history, setHistory] = useState<string[]>([initialDir]);
+  const [historyIndex, setHistoryIndex] = useState(0);
+  const [listing, setListing] = useState<SkillDirListing | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [selectedPath, setSelectedPath] = useState<string | null>(initialFile ?? null);
+  const [preview, setPreview] = useState<SkillFileContent | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    setListing(null);
+    setError(null);
+    listSkillDir(skill, current || undefined)
+      .then((result) => {
+        if (active) setListing(result);
+      })
+      .catch((reason) => {
+        if (active) setError(String(reason));
+      });
+    return () => {
+      active = false;
+    };
+  }, [skill, current]);
+
+  useEffect(() => {
+    if (!selectedPath) {
+      setPreview(null);
+      setPreviewError(null);
+      setPreviewLoading(false);
+      return;
+    }
+    let active = true;
+    setPreview(null);
+    setPreviewError(null);
+    setPreviewLoading(true);
+    readSkillFile(skill, selectedPath)
+      .then((result) => {
+        if (active) setPreview(result);
+      })
+      .catch((reason) => {
+        if (active) setPreviewError(String(reason));
+      })
+      .finally(() => {
+        if (active) setPreviewLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [skill, selectedPath]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const navigate = (path: string) => {
+    setSelectedPath(null);
+    if (path === current) return;
+    setCurrent(path);
+    const next = history.slice(0, historyIndex + 1);
+    next.push(path);
+    setHistory(next);
+    setHistoryIndex(next.length - 1);
+  };
+
+  const goHistory = (index: number) => {
+    if (index < 0 || index >= history.length) return;
+    setSelectedPath(null);
+    setHistoryIndex(index);
+    setCurrent(history[index]);
+  };
+
+  const parent = current.includes("/") ? current.slice(0, current.lastIndexOf("/")) : "";
+  const crumbs = current.split("/").filter(Boolean);
+  const selectedName = selectedPath?.split("/").pop() ?? selectedPath ?? "";
+
+  return (
+    <div
+      className="overlay show"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="sheet explorer-sheet" role="dialog" aria-modal="true" aria-label={`${skill} 文件`}>
+        <div className="explorer-head">
+          <div className="explorer-title">
+            <h2>{skill}</h2>
+            <span className="explorer-sub">文件</span>
+          </div>
+          <button className="btn secondary" onClick={onClose} autoFocus>
+            关闭
+          </button>
+        </div>
+        <div className="explorer-bar">
+          <div className="explorer-nav">
+            <button
+              className="icon-btn"
+              aria-label="后退"
+              title="后退"
+              disabled={historyIndex <= 0}
+              onClick={() => goHistory(historyIndex - 1)}
+            >
+              <Icon name="back" />
+            </button>
+            <button
+              className="icon-btn"
+              aria-label="前进"
+              title="前进"
+              disabled={historyIndex >= history.length - 1}
+              onClick={() => goHistory(historyIndex + 1)}
+            >
+              <Icon name="chev" />
+            </button>
+            <button
+              className="icon-btn"
+              aria-label="上一级"
+              title="上一级"
+              disabled={!current}
+              onClick={() => navigate(parent)}
+            >
+              <Icon name="up" />
+            </button>
+          </div>
+          <div className="breadcrumbs">
+            <button onClick={() => navigate("")}>{skill}</button>
+            {crumbs.map((crumb, i) => (
+              <Fragment key={crumbs.slice(0, i + 1).join("/")}>
+                <Icon name="chev" />
+                <button onClick={() => navigate(crumbs.slice(0, i + 1).join("/"))}>{crumb}</button>
+              </Fragment>
+            ))}
+          </div>
+        </div>
+        <div className="explorer-body">
+          <aside className="explorer-tree" aria-label="文件夹">
+            <FolderNode
+              skill={skill}
+              path=""
+              name={skill}
+              depth={0}
+              current={current}
+              onOpen={navigate}
+              defaultExpanded
+            />
+          </aside>
+          <div className="explorer-main">
+            {selectedPath ? (
+              <div className="explorer-reader">
+                <div className="reader-head">
+                  <button className="btn ghost" onClick={() => setSelectedPath(null)}>
+                    <Icon name="back" />
+                    文件列表
+                  </button>
+                  <span className="avatar filebadge entry-badge">
+                    {fileBadge(selectedName)}
+                  </span>
+                  <div className="reader-title">
+                    <b>{selectedName}</b>
+                    <span>
+                      {selectedPath}
+                      {preview ? ` · ${formatSize(preview.size)}` : ""}
+                    </span>
+                  </div>
+                </div>
+                <div className="reader-scroll">
+                  {previewError ? (
+                    <div className="file-state error">{previewError}</div>
+                  ) : previewLoading ? (
+                    <div className="file-state">正在读取文件…</div>
+                  ) : preview ? (
+                    <div
+                      className={`reader-doc ${fileViewerKind(selectedName) === "code" ? "code" : "table"}`}
+                    >
+                      {fileViewerKind(selectedName) === "markdown" ? (
+                        <Markdown source={preview.content} />
+                      ) : fileViewerKind(selectedName) === "csv" ? (
+                        <CsvView source={preview.content} delimiter="," />
+                      ) : fileViewerKind(selectedName) === "tsv" ? (
+                        <CsvView source={preview.content} delimiter="\t" />
+                      ) : (
+                        <CodeView source={preview.content} fileName={selectedName} />
+                      )}
+                      {preview.truncated && (
+                        <p className="file-truncated">
+                          文件较大，仅预览前 1 MB，完整内容请在资源管理器中查看。
+                        </p>
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="explorer-columns">
+                  <span>名称</span>
+                  <span>修改时间</span>
+                  <span>大小</span>
+                </div>
+                <div className="explorer-list">
+                  {error ? (
+                    <p className="explorer-empty">读取目录失败：{error}</p>
+                  ) : !listing ? (
+                    <p className="explorer-empty">正在读取目录…</p>
+                  ) : listing.entries.length === 0 ? (
+                    <p className="explorer-empty">此文件夹为空</p>
+                  ) : (
+                    listing.entries.map((entry) => (
+                      <button
+                        key={entry.path}
+                        className="explorer-row"
+                        onClick={() =>
+                          entry.isDir ? navigate(entry.path) : setSelectedPath(entry.path)
+                        }
+                        title={entry.name}
+                      >
+                        <span className="explorer-name">
+                          {entry.isDir ? (
+                            <span className="entry-ic">
+                              <Icon name="folder" />
+                            </span>
+                          ) : (
+                            <span className="avatar filebadge entry-badge">
+                              {fileBadge(entry.name)}
+                            </span>
+                          )}
+                          <span>{entry.name}</span>
+                        </span>
+                        <span className="explorer-date">{formatModified(entry.modified)}</span>
+                        <span className="explorer-size">
+                          {entry.isDir ? "—" : formatSize(entry.size)}
+                        </span>
+                      </button>
+                    ))
+                  )}
+                  {listing?.truncated && (
+                    <p className="explorer-empty">项目过多，仅显示前 2000 个。</p>
+                  )}
+                </div>
+                <div className="explorer-status">
+                  <span>
+                    {listing
+                      ? `${listing.entries.length} 个项目`
+                      : error
+                        ? "读取失败"
+                        : "正在读取…"}
+                  </span>
+                  {current && <span>{current}</span>}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function Detail({
   data,
   skill,
@@ -421,6 +1226,7 @@ export function Detail({
   onCheckUpdates,
   onUpdate,
   onAttachSource,
+  onPublish,
 }: OrganizationActions & {
   data: ScanResult;
   skill: SkillInfo;
@@ -440,6 +1246,7 @@ export function Detail({
   onCheckUpdates: () => void;
   onUpdate: () => void;
   onAttachSource: () => void;
+  onPublish: () => void;
 }) {
   const index = data.skills.indexOf(skill);
   const absolute = `${data.centralRoot}\\${skill.name}`;
@@ -447,6 +1254,7 @@ export function Detail({
     (agent) => (skill.agents[agent.id] ?? "none") === "none",
   );
   const linked = data.agents.filter((agent) => skill.agents[agent.id] === "link");
+  const [explorer, setExplorer] = useState<{ file?: string } | null>(null);
 
   return (
     <div className="page">
@@ -468,6 +1276,10 @@ export function Detail({
           <button className="btn secondary favorite" aria-pressed={skill.favorite} onClick={() => onFavorite(skill)}>
             <Icon name="star" />{skill.favorite ? "已收藏" : "收藏"}
           </button>
+          <button className="btn secondary" onClick={onPublish}>
+            <Icon name="cloud" />
+            发布到市场
+          </button>
           <button className="btn secondary" onClick={onArchive}>
             <Icon name="archive" />
             归档
@@ -480,6 +1292,10 @@ export function Detail({
       </div>
       <div className="pathrow">
         <code>{absolute}</code>
+        <button className="btn ghost" onClick={() => setExplorer({})}>
+          <Icon name="folder" />
+          浏览文件
+        </button>
         <button className="btn ghost" onClick={onCopyPath}>
           复制
         </button>
@@ -574,7 +1390,7 @@ export function Detail({
             </div>
             <div className="irow">
               <span className="k">分类</span>
-              <button className="category-chip" onClick={() => onCategory(skill)}>{skill.category || "设置分类"}</button>
+              <button className="category-chip" data-set={skill.category ? "true" : "false"} onClick={() => onCategory(skill)}>{skill.category || "设置分类"}</button>
             </div>
             <div className="irow">
               <span className="k">大小</span>
@@ -617,31 +1433,6 @@ export function Detail({
           </section>
           <section className="group">
             <div className="group-head">
-              <b>文件</b>
-              <span>{skill.files.toLocaleString()} 个</span>
-            </div>
-            <div className="arow" style={{ minHeight: 56 }}>
-              <span className="avatar filebadge">MD</span>
-              <span className="a-t">
-                <b>SKILL.md</b>
-                <code>{formatHome(`${absolute}\\SKILL.md`, data.home)}</code>
-              </span>
-            </div>
-            {skill.files > 1 && (
-              <div className="arow" style={{ minHeight: 56 }}>
-                <span className="avatar filebadge">+{compactCount(skill.files - 1)}</span>
-                <span className="a-t">
-                  <b>其余 {(skill.files - 1).toLocaleString()} 个文件</b>
-                  <code>随技能一起存放</code>
-                </span>
-              </div>
-            )}
-            <p className="rule">
-              修改中央库会立即作用于所有链接；移除技能只删除链接，不删除中央库。
-            </p>
-          </section>
-          <section className="group">
-            <div className="group-head">
               <b>同步</b>
             </div>
             <div className="syncbox">
@@ -654,6 +1445,302 @@ export function Detail({
           </section>
         </div>
       </div>
+      <div style={{ height: 26 }} />
+      {explorer && (
+        <FileExplorer
+          skill={skill.name}
+          initialFile={explorer.file}
+          onClose={() => setExplorer(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+export function MarketView({
+  data,
+  onInstall,
+}: {
+  data: ScanResult;
+  onInstall: (name: string) => Promise<boolean>;
+}) {
+  const [catalog, setCatalog] = useState<MarketCatalog | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [category, setCategory] = useState("*");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [selected, setSelected] = useState<MarketSkill | null>(null);
+  const [installing, setInstalling] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  const load = () => {
+    setLoading(true);
+    setError(null);
+    marketCatalog()
+      .then(setCatalog)
+      .catch((err) => setError(String(err)))
+      .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDown = (event: MouseEvent) => {
+      if (!menuRef.current?.contains(event.target as Node)) setMenuOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen]);
+
+  useEffect(() => {
+    if (!selected) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setSelected(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selected]);
+
+  const skills = catalog?.skills ?? [];
+  const installed = new Set(data.skills.map((skill) => skill.name));
+  const categories = [...new Set(skills.map((skill) => skill.category).filter(Boolean))].sort();
+  const categoryFilter =
+    category.startsWith("category:") && !categories.includes(category.slice(9))
+      ? "*"
+      : category;
+  const categoryOptions = [
+    { value: "*", label: "全部分类" },
+    { value: "", label: "未分类" },
+    ...categories.map((name) => ({ value: "category:" + name, label: name })),
+  ];
+  const categoryLabel =
+    categoryOptions.find((option) => option.value === categoryFilter)?.label ?? "全部分类";
+  const needle = query.trim().toLowerCase();
+  const filtered = skills.filter(
+    (skill) =>
+      (!needle ||
+        skill.name.toLowerCase().includes(needle) ||
+        skill.description.toLowerCase().includes(needle) ||
+        skill.author.toLowerCase().includes(needle)) &&
+      (categoryFilter === "*" ||
+        categoryFilter === (skill.category ? "category:" + skill.category : "")),
+  );
+
+  return (
+    <div className="page">
+      <div className="page-head">
+        <div>
+          <h1>技能市场</h1>
+          <p className="sub">
+            浏览并安装其他用户共享的技能。安装后写入中央库并链接到可用 Agent，更新在「技能库」中确认。
+          </p>
+        </div>
+        <div className="head-actions">
+          <button className="btn secondary" onClick={load} disabled={loading}>
+            <Icon name="sync" className={loading ? "spin" : undefined} />
+            刷新
+          </button>
+          <label className="search">
+            <Icon name="search" />
+            <input
+              value={query}
+              onChange={(event) => setQuery(event.currentTarget.value)}
+              placeholder="搜索技能"
+              aria-label="搜索市场技能"
+            />
+          </label>
+        </div>
+      </div>
+      <section className="group plain" style={{ marginTop: 2 }}>
+        <div className="group-head library-heading">
+          <div className="gh-title">
+            <div className="filter-menu" ref={menuRef}>
+              <button
+                type="button"
+                className="filter-trigger"
+                aria-haspopup="listbox"
+                aria-expanded={menuOpen}
+                onClick={() => setMenuOpen((open) => !open)}
+              >
+                <span className="label">{categoryLabel}</span>
+                <Icon name="chevdown" />
+              </button>
+              {menuOpen && (
+                <div className="filter-pop" role="listbox" aria-label="筛选市场分类">
+                  {categoryOptions.map((option) => (
+                    <button
+                      key={option.value || "none"}
+                      type="button"
+                      role="option"
+                      aria-selected={categoryFilter === option.value}
+                      className={categoryFilter === option.value ? "on" : undefined}
+                      onClick={() => {
+                        setCategory(option.value);
+                        setMenuOpen(false);
+                      }}
+                    >
+                      <span>{option.label}</span>
+                      {categoryFilter === option.value && <Icon name="check" />}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            <span className="count">{filtered.length} 个</span>
+          </div>
+          <span className="gh-tools">
+            {catalog && <span>{catalog.repo.replace("https://", "")}</span>}
+          </span>
+        </div>
+        {loading && !catalog && (
+          <div className="empty">
+            <Icon name="cloud" />
+            <b>正在加载市场…</b>
+            <p>从 GitHub 读取技能索引。</p>
+          </div>
+        )}
+        {!loading && error && (
+          <div className="empty">
+            <Icon name="warn" />
+            <b>市场加载失败</b>
+            <p>{error}</p>
+            <button className="btn secondary" onClick={load}>
+              重试
+            </button>
+          </div>
+        )}
+        {catalog && filtered.length > 0 && (
+          <div className="cards">
+            {filtered.map((skill) => {
+              const isInstalled = installed.has(skill.name);
+              return (
+                <div
+                  className="card"
+                  key={skill.name}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setSelected(skill)}
+                  onKeyDown={(event) => {
+                    if (event.target !== event.currentTarget) return;
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      setSelected(skill);
+                    }
+                  }}
+                >
+                  <div className="card-head">
+                    <SkillIcon skill={skill} index={skills.indexOf(skill)} />
+                    <span className="nm">
+                      <b>{skill.name}</b>
+                      <em>
+                        {skill.author || "匿名"} · {skill.files.length} 个文件
+                      </em>
+                    </span>
+                    <span className="chev">
+                      <Icon name="chev" />
+                    </span>
+                  </div>
+                  <p className="card-desc">{skill.description || "暂无描述"}</p>
+                  <div className="card-foot">
+                    <span className="left">
+                      {isInstalled ? (
+                        <span className="pill link">
+                          <Icon name="check" />
+                          已安装
+                        </span>
+                      ) : (
+                        <span className="pill none">
+                          <Icon name="dash" />
+                          未安装
+                        </span>
+                      )}
+                    </span>
+                    <span className="none">{skill.category || "未分类"}</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {catalog && filtered.length === 0 && (
+          <div className="empty">
+            <Icon name="store" />
+            <b>{skills.length === 0 ? "市场还没有技能" : "没有匹配的技能"}</b>
+            <p>
+              {skills.length === 0
+                ? "在技能详情页点「发布到市场」，创建第一个 PR。"
+                : "试试其他分类或关键词。"}
+            </p>
+          </div>
+        )}
+      </section>
+      {selected && (
+        <div
+          className="overlay show"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setSelected(null);
+          }}
+        >
+          <div className="sheet wide" role="dialog" aria-modal="true" aria-label={selected.name}>
+            <h2>{selected.name}</h2>
+            <p className="sd">
+              {selected.author || "匿名"}
+              {selected.description ? ` · ${selected.description}` : ""}
+            </p>
+            <div className="warnbox">
+              <Icon name="warn" />
+              <span>
+                技能是给 AI Agent 的指令，可能包含脚本或提示注入。安装前请阅读下面的 SKILL.md；更新前会再确认一次。
+              </span>
+            </div>
+            <pre className="md-preview">
+              {selected.skillMd || "索引中没有 SKILL.md 内容，请在市场仓库查看。"}
+            </pre>
+            {selected.files.length > 0 && (
+              <div className="market-files">
+                {selected.files.slice(0, 60).map((file) => (
+                  <code key={file}>{file}</code>
+                ))}
+                {selected.files.length > 60 && <code>+{selected.files.length - 60}</code>}
+              </div>
+            )}
+            <div className="actions">
+              <button className="btn secondary" onClick={() => setSelected(null)}>
+                关闭
+              </button>
+              <button
+                className="btn primary"
+                disabled={installing || installed.has(selected.name)}
+                onClick={() => {
+                  const name = selected.name;
+                  setInstalling(true);
+                  void onInstall(name).then((ok) => {
+                    setInstalling(false);
+                    if (ok) setSelected(null);
+                  });
+                }}
+              >
+                {installed.has(selected.name)
+                  ? "已安装"
+                  : installing
+                    ? "安装中…"
+                    : "安装到中央库"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       <div style={{ height: 26 }} />
     </div>
   );
@@ -1084,8 +2171,14 @@ export function Settings({
   autoSync,
   onChangeAutoSync,
   onChangeRoot,
+  marketRepo,
+  onChangeMarketRepo,
   onTheme,
   onToast,
+  appVersion,
+  appUpdate,
+  onCheckAppUpdate,
+  onInstallAppUpdate,
 }: {
   data: ScanResult;
   sync: SyncStatus | null;
@@ -1093,12 +2186,45 @@ export function Settings({
   autoSync: AutoSyncSetting;
   onChangeAutoSync: (next: AutoSyncSetting) => void;
   onChangeRoot: () => void;
+  marketRepo: string;
+  onChangeMarketRepo: () => void;
   onTheme: (theme: Theme) => void;
   onToast: (message: string) => void;
+  appVersion: string | null;
+  appUpdate: AppUpdateState;
+  onCheckAppUpdate: () => void;
+  onInstallAppUpdate: () => void;
 }) {
   const remote = sync?.remote ?? null;
   const isHttps = remote?.startsWith("https://") ?? false;
   const [auto, setAuto] = useState<boolean | null>(null);
+  const updateBusy =
+    appUpdate.status === "checking" ||
+    appUpdate.status === "downloading" ||
+    appUpdate.status === "installing";
+  const updateSummary =
+    appUpdate.status === "checking"
+      ? "正在检查更新…"
+      : appUpdate.status === "latest"
+        ? "已是最新版本。启动时会自动检查。"
+        : appUpdate.status === "available"
+          ? "发现新版本，可在下方下载并安装。"
+          : appUpdate.status === "downloading"
+            ? "正在下载更新包…"
+            : appUpdate.status === "installing"
+              ? "正在安装更新…"
+              : appUpdate.status === "error"
+                ? `检查更新失败：${appUpdate.message}`
+                : "启动时自动检查 GitHub Releases 中的新版本。";
+  const releaseTimestamp =
+    appUpdate.status === "available" && appUpdate.date ? Date.parse(appUpdate.date) : NaN;
+  const releaseDate = Number.isNaN(releaseTimestamp)
+    ? ""
+    : formatDate(Math.floor(releaseTimestamp / 1000));
+  const progress =
+    appUpdate.status === "downloading" && appUpdate.total && appUpdate.total > 0
+      ? Math.min(100, Math.round((appUpdate.downloaded / appUpdate.total) * 100))
+      : null;
 
   useEffect(() => {
     autostartEnabled()
@@ -1198,6 +2324,23 @@ export function Settings({
         </section>
         <section className="group">
           <div className="group-head">
+            <b>技能市场</b>
+          </div>
+          <div className="setrow">
+            <div className="s-t">
+              <b>市场仓库</b>
+              <p>GitHub 仓库，main 分支的 index.json 为市场索引；发布技能会向该仓库创建 PR。</p>
+            </div>
+            <span className="val">
+              <code>{marketRepo ? marketRepo.replace("https://github.com/", "") : "—"}</code>
+            </span>
+            <button className="btn secondary" onClick={onChangeMarketRepo}>
+              更改
+            </button>
+          </div>
+        </section>
+        <section className="group">
+          <div className="group-head">
             <b>同步</b>
           </div>
           <div className="setrow">
@@ -1277,6 +2420,76 @@ export function Settings({
                   : "尚未配置"}
             </span>
           </div>
+        </section>
+        <section className="group">
+          <div className="group-head">
+            <b>软件更新</b>
+          </div>
+          <div className="setrow">
+            <div className="s-t">
+              <b>当前版本</b>
+              <p>{updateSummary}</p>
+            </div>
+            <span className="val">
+              <code>{appVersion ? `v${appVersion}` : "—"}</code>
+            </span>
+            <button
+              className="btn secondary"
+              disabled={updateBusy}
+              onClick={onCheckAppUpdate}
+            >
+              <Icon name="sync" className={appUpdate.status === "checking" ? "spin" : undefined} />
+              {appUpdate.status === "checking" ? "检查中…" : "检查更新"}
+            </button>
+          </div>
+          {appUpdate.status === "available" && (
+            <div className="setrow update-row">
+              <div className="s-t">
+                <b>发现新版本 v{appUpdate.version}</b>
+                <p>
+                  {releaseDate ? `发布于 ${releaseDate}。` : ""}
+                  从 GitHub Releases 下载并安装，完成后应用会自动重启。
+                </p>
+                {appUpdate.body && <pre className="update-notes">{appUpdate.body}</pre>}
+              </div>
+              <button className="btn primary" onClick={onInstallAppUpdate}>
+                <Icon name="download" />
+                下载并安装
+              </button>
+            </div>
+          )}
+          {appUpdate.status === "downloading" && (
+            <div className="setrow update-row">
+              <div className="s-t">
+                <b>正在下载 v{appUpdate.version}</b>
+                <p>
+                  {formatSize(appUpdate.downloaded)}
+                  {appUpdate.total ? ` / ${formatSize(appUpdate.total)}` : ""}
+                  {progress === null ? "" : ` · ${progress}%`}
+                </p>
+                <div
+                  className={`update-progress${progress === null ? " indeterminate" : ""}`}
+                  role="progressbar"
+                  aria-label="下载进度"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={progress ?? undefined}
+                >
+                  <i style={progress === null ? undefined : { width: `${progress}%` }} />
+                </div>
+              </div>
+              <span className="val">{progress === null ? "下载中" : `${progress}%`}</span>
+            </div>
+          )}
+          {appUpdate.status === "installing" && (
+            <div className="setrow update-row">
+              <div className="s-t">
+                <b>正在安装 v{appUpdate.version}</b>
+                <p>安装程序会关闭应用并自动重启，请稍候。</p>
+              </div>
+              <span className="val">安装中…</span>
+            </div>
+          )}
         </section>
       </div>
       <p className="sub" style={{ fontSize: 12, marginTop: 16 }}>

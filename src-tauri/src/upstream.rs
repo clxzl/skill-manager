@@ -102,7 +102,7 @@ fn unique_id() -> String {
     format!("{}-{nanos}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
-fn clone_shallow(repo: &str) -> Result<PathBuf, AppError> {
+pub(crate) fn clone_shallow(repo: &str) -> Result<PathBuf, AppError> {
     let tmp = std::env::temp_dir().join(format!("skill-manager-clone-{}", unique_id()));
     let _ = fs::remove_dir_all(&tmp);
     let out = git()
@@ -135,7 +135,7 @@ pub(crate) fn head_commit(dir: &Path) -> Result<String, AppError> {
     Ok(sha)
 }
 
-fn validate_repo(repo: &str) -> Result<(), AppError> {
+pub(crate) fn validate_repo(repo: &str) -> Result<(), AppError> {
     let allowed = repo.starts_with("https://") || repo.starts_with("file://");
     if !allowed {
         return Err(AppError::Msg("仅支持 https:// 或 file:// 来源".into()));
@@ -172,7 +172,7 @@ fn repo_head(repo: &str) -> Result<String, AppError> {
     Ok(sha.to_lowercase())
 }
 
-fn collect_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+pub(crate) fn collect_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -340,7 +340,7 @@ pub fn check_updates(root: &Path) -> UpdateReport {
     report
 }
 
-fn resolve_subdir(clone: &Path, subdir: &str) -> Result<PathBuf, AppError> {
+pub(crate) fn resolve_subdir(clone: &Path, subdir: &str) -> Result<PathBuf, AppError> {
     if subdir.is_empty() {
         return Ok(clone.to_path_buf());
     }
@@ -360,7 +360,7 @@ fn resolve_subdir(clone: &Path, subdir: &str) -> Result<PathBuf, AppError> {
     Ok(dir)
 }
 
-fn staging_dir(root: &Path) -> PathBuf {
+pub(crate) fn staging_dir(root: &Path) -> PathBuf {
     let base = root.parent().unwrap_or(root);
     let path = base.join(format!(".skill-manager-tmp-{}", unique_id()));
     let _ = fs::create_dir_all(&path);

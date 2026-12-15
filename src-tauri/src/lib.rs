@@ -1,3 +1,4 @@
+mod market;
 mod scan;
 mod sync;
 mod upstream;
@@ -39,6 +40,8 @@ struct Config {
     remote_user: Option<String>,
     #[serde(default)]
     credential: bool,
+    #[serde(default)]
+    market_repo: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     libraries: BTreeMap<PathBuf, BTreeMap<String, scan::SkillOrganization>>,
 }
@@ -63,6 +66,15 @@ struct AppState {
 impl AppState {
     fn root(&self) -> PathBuf {
         PathBuf::from(&self.config.lock().unwrap().central_root)
+    }
+
+    fn market_repo(&self) -> String {
+        let repo = self.config.lock().unwrap().market_repo.trim().to_string();
+        if repo.is_empty() {
+            market::DEFAULT_MARKET_REPO.to_string()
+        } else {
+            repo
+        }
     }
 
     fn scan(&self, root: &Path) -> ScanResult {
@@ -130,6 +142,7 @@ fn load_config(path: &Path, default_root: &Path) -> Config {
             central_root: default_root.to_string_lossy().into_owned(),
             remote_user: None,
             credential: false,
+            market_repo: String::new(),
             libraries: BTreeMap::new(),
         })
 }
@@ -291,6 +304,41 @@ fn attach_source(
 }
 
 #[tauri::command(async)]
+fn market_catalog(state: State<AppState>) -> Result<market::MarketCatalog, AppError> {
+    market::catalog(&state.market_repo())
+}
+
+#[tauri::command]
+fn get_market_repo(state: State<AppState>) -> String {
+    state.market_repo()
+}
+
+#[tauri::command]
+fn set_market_repo(repo: String, state: State<AppState>) -> Result<String, AppError> {
+    let (url, _, _) = market::normalize_repo(&repo)?;
+    state.edit_config(|config| {
+        config.market_repo = url.clone();
+        Ok(())
+    })?;
+    Ok(url)
+}
+
+#[tauri::command(async)]
+fn market_install(skill: String, state: State<AppState>) -> Result<ScanResult, AppError> {
+    let root = state.root();
+    market::install(&root, &state.market_repo(), &skill)?;
+    for agent in scan::agents(&state.home, &root) {
+        let _ = scan::create_link(&root, &state.home, &skill, &agent.id);
+    }
+    Ok(state.scan(&root))
+}
+
+#[tauri::command(async)]
+fn market_publish(skill: String, state: State<AppState>) -> Result<String, AppError> {
+    market::publish(&state.root(), &skill, &state.market_repo())
+}
+
+#[tauri::command(async)]
 fn sync_status(state: State<AppState>) -> SyncStatus {
     let status = sync::status(&state.root());
     decorate(status, &state.config.lock().unwrap())
@@ -319,6 +367,24 @@ fn sync_now(state: State<AppState>) -> Result<SyncStatus, AppError> {
     let skills = scan::scan(&root, &state.home).skills.len();
     let status = sync::sync_now(&root, skills)?;
     Ok(decorate(status, &state.config.lock().unwrap()))
+}
+
+#[tauri::command]
+fn list_skill_dir(
+    skill: String,
+    dir: Option<String>,
+    state: State<AppState>,
+) -> Result<scan::SkillDirListing, AppError> {
+    scan::list_skill_dir(&state.root(), &skill, dir.as_deref())
+}
+
+#[tauri::command]
+fn read_skill_file(
+    skill: String,
+    path: String,
+    state: State<AppState>,
+) -> Result<scan::SkillFileContent, AppError> {
+    scan::read_skill_file(&state.root(), &skill, &path)
 }
 
 #[tauri::command]
@@ -360,6 +426,8 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--hidden"]),
         ))
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let home = app.path().home_dir()?;
             let default_root = home.join(".agents").join("skills");
@@ -428,8 +496,15 @@ pub fn run() {
             sync_status,
             connect_remote,
             sync_now,
+            list_skill_dir,
+            read_skill_file,
             reveal_skill,
-            reveal_agent
+            reveal_agent,
+            market_catalog,
+            get_market_repo,
+            set_market_repo,
+            market_install,
+            market_publish
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
