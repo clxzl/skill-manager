@@ -605,18 +605,18 @@ export default function App() {
   const publishToMarket = (name: string) => {
     setSheet({
       title: `发布 ${name} 到技能市场？`,
-      desc: "技能文件会提交到市场仓库的新分支并创建 Pull Request，合并后其他人即可在「技能市场」安装。",
+      desc: "技能文件会直接提交到市场仓库的默认分支，发布后其他人即可在「技能市场」安装；没有推送权限时仍会创建 Pull Request。",
       warn: "需要 GitHub 访问令牌（复用「同步」页保存在凭据管理器里的凭据，需 repo 权限）。符号链接与 .skill-source.json 不会上传。",
-      confirmLabel: "创建 PR",
+      confirmLabel: "直接发布",
       onConfirm: async () => {
-        showToast("正在创建 PR…");
+        showToast("正在发布到市场…");
         try {
-          const url = await marketPublish(name);
-          showToast("已创建 PR");
+          const result = await marketPublish(name);
+          showToast(result.direct ? "已发布到技能市场" : "已创建 PR，合并后可见");
           try {
-            await openUrl(url);
+            await openUrl(result.url);
           } catch {
-            showToast(`PR：${url}`);
+            showToast(result.direct ? `发布完成：${result.url}` : `PR：${result.url}`);
           }
         } catch (error) {
           showToast(String(error));

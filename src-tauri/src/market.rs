@@ -41,6 +41,13 @@ pub struct MarketCatalog {
     pub skills: Vec<MarketSkill>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishResult {
+    pub url: String,
+    pub direct: bool,
+}
+
 #[derive(Deserialize)]
 struct MarketIndex {
     #[serde(default)]
@@ -208,11 +215,7 @@ impl GitHub {
 
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, AppError> {
         let url = format!("https://api.github.com{path}");
-        let request = if method == "GET" {
-            self.agent.get(&url)
-        } else {
-            self.agent.post(&url)
-        };
+        let request = self.agent.request(method, &url);
         let request = request
             .set("Authorization", &format!("Bearer {}", self.token))
             .set("Accept", "application/vnd.github+json")
@@ -280,8 +283,8 @@ fn ensure_fork(api: &GitHub, owner: &str, repo: &str, login: &str) -> Result<Str
     )))
 }
 
-/// 将中央库技能提交到市场仓库分支并创建 PR，返回 PR 链接
-pub fn publish(root: &Path, skill: &str, repo_input: &str) -> Result<String, AppError> {
+/// 将中央库技能发布到市场：有推送权限时直接提交默认分支，否则创建 PR
+pub fn publish(root: &Path, skill: &str, repo_input: &str) -> Result<PublishResult, AppError> {
     let (_, owner, repo) = normalize_repo(repo_input)?;
     let dir = scan::skill_dir(root, skill)?;
     if fs::symlink_metadata(root.join(skill)).is_ok_and(|md| md.file_type().is_symlink()) {
@@ -406,6 +409,17 @@ pub fn publish(root: &Path, skill: &str, repo_input: &str) -> Result<String, App
         }),
     )?;
     let commit_sha = sha_of(&commit, "sha")?;
+    if can_push {
+        api.call(
+            "PATCH",
+            &format!("/repos/{owner}/{repo}/git/refs/heads/{default_branch}"),
+            Some(json!({"sha": commit_sha, "force": false})),
+        )?;
+        return Ok(PublishResult {
+            url: format!("https://github.com/{owner}/{repo}/commit/{commit_sha}"),
+            direct: true,
+        });
+    }
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -415,16 +429,11 @@ pub fn publish(root: &Path, skill: &str, repo_input: &str) -> Result<String, App
         &format!("/repos/{target}/git/refs"),
         json!({"ref": format!("refs/heads/{branch}"), "sha": commit_sha}),
     )?;
-    let head = if can_push {
-        branch
-    } else {
-        format!("{login}:{branch}")
-    };
     let pr = api.post(
         &format!("/repos/{owner}/{repo}/pulls"),
         json!({
             "title": format!("{}技能 {skill}", if has_remote { "更新" } else { "新增" }),
-            "head": head,
+            "head": format!("{login}:{branch}"),
             "base": default_branch,
             "body": format!(
                 "由 Skill Manager 发布，包含 {} 个文件。合并后会自动更新市场索引。",
@@ -432,10 +441,11 @@ pub fn publish(root: &Path, skill: &str, repo_input: &str) -> Result<String, App
             ),
         }),
     )?;
-    pr["html_url"]
+    let url = pr["html_url"]
         .as_str()
         .map(str::to_string)
-        .ok_or_else(|| AppError::Msg("GitHub 没有返回 PR 链接".into()))
+        .ok_or_else(|| AppError::Msg("GitHub 没有返回 PR 链接".into()))?;
+    Ok(PublishResult { url, direct: false })
 }
 
 #[cfg(test)]

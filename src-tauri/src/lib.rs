@@ -334,7 +334,7 @@ fn market_install(skill: String, state: State<AppState>) -> Result<ScanResult, A
 }
 
 #[tauri::command(async)]
-fn market_publish(skill: String, state: State<AppState>) -> Result<String, AppError> {
+fn market_publish(skill: String, state: State<AppState>) -> Result<market::PublishResult, AppError> {
     market::publish(&state.root(), &skill, &state.market_repo())
 }
 

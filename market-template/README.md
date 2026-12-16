@@ -10,9 +10,9 @@
 
 ## 发布方式
 
-1. 在 App 的「技能库 › 技能详情」点「发布到市场」，App 自动 fork / 建分支并创建 PR；
-2. 或手动复制技能目录到 `skills/<名称>/` 后提 PR。
+1. 在 App 的「技能库 › 技能详情」点「发布到市场」：对市场仓库有推送权限时直接提交到默认分支；没有权限时自动 fork 并创建 Pull Request；
+2. 或手动复制技能目录到 `skills/<名称>/` 后提交 / 提 PR。
 
-审核合并后 Action 自动更新 `index.json`，其他人即可在「技能市场」看到并安装。
+提交到 `main` 后 Action 会自动更新 `index.json`，其他人即可在「技能市场」看到并安装。
 
 SKILL.md 的 frontmatter 支持 `description`、`category`、`author`（缺省 author 取该目录最后一次提交的作者）。

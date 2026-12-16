@@ -106,6 +106,11 @@ export interface MarketCatalog {
   skills: MarketSkill[];
 }
 
+export interface MarketPublishResult {
+  url: string;
+  direct: boolean;
+}
+
 export interface SyncCommit {
   hash: string;
   message: string;
@@ -171,7 +176,8 @@ export const marketCatalog = () => invoke<MarketCatalog>("market_catalog");
 export const getMarketRepo = () => invoke<string>("get_market_repo");
 export const setMarketRepo = (repo: string) => invoke<string>("set_market_repo", { repo });
 export const marketInstall = (skill: string) => invoke<ScanResult>("market_install", { skill });
-export const marketPublish = (skill: string) => invoke<string>("market_publish", { skill });
+export const marketPublish = (skill: string) =>
+  invoke<MarketPublishResult>("market_publish", { skill });
 export const autostartEnabled = () => isEnabled();
 export const setAutostart = (on: boolean) => (on ? enable() : disable());
 export const currentAppVersion = () => getVersion();

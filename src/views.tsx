@@ -1679,7 +1679,7 @@ export function MarketView({
             <b>{skills.length === 0 ? "市场还没有技能" : "没有匹配的技能"}</b>
             <p>
               {skills.length === 0
-                ? "在技能详情页点「发布到市场」，创建第一个 PR。"
+                ? "在技能详情页点「发布到市场」，直接发布第一个技能。"
                 : "试试其他分类或关键词。"}
             </p>
           </div>
@@ -2329,7 +2329,7 @@ export function Settings({
           <div className="setrow">
             <div className="s-t">
               <b>市场仓库</b>
-              <p>GitHub 仓库，main 分支的 index.json 为市场索引；发布技能会向该仓库创建 PR。</p>
+              <p>GitHub 仓库，main 分支的 index.json 为市场索引；有推送权限时发布技能会直接提交到默认分支，否则创建 PR。</p>
             </div>
             <span className="val">
               <code>{marketRepo ? marketRepo.replace("https://github.com/", "") : "—"}</code>
