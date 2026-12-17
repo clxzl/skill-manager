@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 
@@ -93,6 +92,17 @@ function walk(dir, base = dir, out = []) {
   return out;
 }
 
+// 浅克隆里 git log 无法按路径追溯历史，作者沿用旧索引，新技能回退到发布者账号
+const previous = new Map();
+try {
+  const parsed = JSON.parse(readFileSync(join(root, "index.json"), "utf8"));
+  for (const item of parsed.skills ?? []) {
+    if (item?.name) previous.set(item.name, item);
+  }
+} catch {
+  // 首次生成索引时没有旧索引
+}
+
 const skills = [];
 if (existsSync(skillsDir)) {
   for (const entry of readdirSync(skillsDir, { withFileTypes: true }).sort((a, b) =>
@@ -108,18 +118,15 @@ if (existsSync(skillsDir)) {
     if (total > MAX_BYTES) throw new Error(`${entry.name} 总大小超过 5 MB`);
     const text = readFileSync(join(dir, "SKILL.md"), "utf8");
     const meta = describe(text, entry.name);
-    let author = meta.author;
-    if (!author) {
-      try {
-        author = execFileSync("git", ["log", "-1", "--format=%an", "--", `skills/${entry.name}`], {
-          cwd: root,
-          encoding: "utf8",
-        }).trim();
-      } catch {
-        // 非 Git 环境或尚无提交时留空，App 显示为匿名
-      }
-    }
+    const prev = previous.get(entry.name);
     const publisher = readPublisher(dir);
+    if (!publisher.login && prev) {
+      publisher.provider = String(prev.provider ?? "").trim().toLowerCase().slice(0, 20);
+      publisher.login = String(prev.publisher ?? "").trim().slice(0, 80);
+    }
+    let author = meta.author;
+    if (!author) author = String(prev?.author ?? "").trim();
+    if (!author) author = publisher.login;
     skills.push({
       ...meta,
       author: author.slice(0, 80),

@@ -452,19 +452,6 @@ fn git_identity(root: &Path) -> (String, String) {
     (name, email)
 }
 
-fn git_log_author(repo_dir: &Path, skill: &str) -> Option<String> {
-    let output = git_output(
-        repo_dir,
-        &["log", "-1", "--format=%an", "--", &format!("skills/{skill}")],
-    )
-    .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let author = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!author.is_empty()).then_some(author)
-}
-
 fn take_chars(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
@@ -747,6 +734,13 @@ fn collect_market_files(
 
 /// 按 market-template/scripts/build-index.mjs 的规则重建市场索引
 fn build_market_index(repo_dir: &Path, fallback_author: &str) -> Result<(), AppError> {
+    // 浅克隆里 git log 无法按路径追溯历史，且可能把所有无 author 的技能误判成最近提交者；
+    // 改用旧索引保留下来的作者/发布者信息，新技能则回退到发布者账号。
+    let previous: BTreeMap<String, MarketSkill> = fs::read_to_string(repo_dir.join("index.json"))
+        .ok()
+        .and_then(|raw| parse_index(&raw).ok())
+        .map(|items| items.into_iter().map(|item| (item.name.clone(), item)).collect())
+        .unwrap_or_default();
     let skills_dir = repo_dir.join("skills");
     let mut skills = Vec::new();
     if skills_dir.is_dir() {
@@ -783,11 +777,30 @@ fn build_market_index(repo_dir: &Path, fallback_author: &str) -> Result<(), AppE
             let text = fs::read_to_string(dir.join("SKILL.md"))
                 .map_err(|error| AppError::Msg(format!("读取 {name}/SKILL.md 失败：{error}")))?;
             let (description, category, mut author) = describe_skill(&text);
-            if author.is_empty() {
-                author = git_log_author(repo_dir, &name)
-                    .unwrap_or_else(|| fallback_author.to_string());
+            let prev = previous.get(&name);
+            let publisher = read_publisher(&dir).or_else(|| {
+                let prev = prev?;
+                let publisher = sanitize_publisher(&Publisher {
+                    provider: prev.provider.clone(),
+                    login: prev.publisher.clone(),
+                });
+                (!publisher.login.is_empty()).then_some(publisher)
+            });
+            if author.is_empty()
+                && let Some(prev_author) = prev
+                    .map(|item| item.author.trim())
+                    .filter(|value| !value.is_empty())
+            {
+                author = prev_author.to_string();
             }
-            let publisher = read_publisher(&dir);
+            if author.is_empty()
+                && let Some(publisher) = publisher.as_ref()
+            {
+                author = publisher.login.clone();
+            }
+            if author.is_empty() {
+                author = fallback_author.to_string();
+            }
             skills.push(MarketSkill {
                 name,
                 description: take_chars(&description, 400),
@@ -1802,6 +1815,48 @@ mod tests {
         assert_eq!(skills[0].author, "bob");
         assert_eq!(skills[0].description, "第一行说明");
         assert_eq!(skills[0].files, vec!["SKILL.md"]);
+    }
+
+    #[test]
+    fn keeps_previous_author_and_publisher_when_rebuilding_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        fs::create_dir_all(repo.join("skills/old")).unwrap();
+        fs::write(
+            repo.join("skills/old/SKILL.md"),
+            "---\ndescription: Old skill\n---\n# Old\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("index.json"),
+            r#"{"skills":[{"name":"old","description":"Old skill","author":"alice","publisher":"alice","provider":"gitee"}]}"#,
+        )
+        .unwrap();
+
+        build_market_index(repo, "uploader").unwrap();
+        let skills = parse_index(&fs::read_to_string(repo.join("index.json")).unwrap()).unwrap();
+        assert_eq!(skills[0].author, "alice");
+        assert_eq!(skills[0].publisher, "alice");
+        assert_eq!(skills[0].provider, "gitee");
+
+        fs::create_dir_all(repo.join("skills/fresh")).unwrap();
+        fs::write(
+            repo.join("skills/fresh/SKILL.md"),
+            "---\ndescription: Fresh skill\n---\n# Fresh\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("skills/fresh/.market.json"),
+            r#"{"provider":"gitee","login":"bob"}"#,
+        )
+        .unwrap();
+        build_market_index(repo, "uploader").unwrap();
+        let skills = parse_index(&fs::read_to_string(repo.join("index.json")).unwrap()).unwrap();
+        let old = skills.iter().find(|item| item.name == "old").unwrap();
+        let fresh = skills.iter().find(|item| item.name == "fresh").unwrap();
+        assert_eq!(old.author, "alice");
+        assert_eq!(fresh.author, "bob");
+        assert_eq!(fresh.publisher, "bob");
     }
 
     #[test]

@@ -100,6 +100,7 @@ export type AppUpdateState =
   | { status: "latest"; checkedAt: number }
   | { status: "available"; version: string; date?: string; body?: string }
   | { status: "downloading"; version: string; downloaded: number; total: number | null }
+  | { status: "ready"; version: string; date?: string; body?: string }
   | { status: "installing"; version: string }
   | { status: "error"; message: string };
 
@@ -2325,23 +2326,28 @@ export function Settings({
   const updateBusy =
     appUpdate.status === "checking" ||
     appUpdate.status === "downloading" ||
+    appUpdate.status === "ready" ||
     appUpdate.status === "installing";
   const updateSummary =
     appUpdate.status === "checking"
       ? "正在检查更新…"
       : appUpdate.status === "latest"
-        ? "已是最新版本。启动时会自动检查。"
+        ? "已是最新版本。每 10 分钟自动检查一次。"
         : appUpdate.status === "available"
-          ? "发现新版本，可在下方下载并安装。"
+          ? "发现新版本，下载失败，可重新下载。"
           : appUpdate.status === "downloading"
-            ? "正在下载更新包…"
-            : appUpdate.status === "installing"
-              ? "正在安装更新…"
-              : appUpdate.status === "error"
-                ? `检查更新失败：${appUpdate.message}`
-                : "启动时自动检查 GitHub Releases 中的新版本。";
+            ? "正在后台下载更新包，完成后会提醒你重启安装。"
+            : appUpdate.status === "ready"
+              ? "新版本已下载完成，重启应用即可完成安装。"
+              : appUpdate.status === "installing"
+                ? "正在安装更新…"
+                : appUpdate.status === "error"
+                  ? `检查更新失败：${appUpdate.message}`
+                  : "每 10 分钟自动检查 GitHub Releases 中的新版本，发现更新后后台下载并提醒重启。";
   const releaseTimestamp =
-    appUpdate.status === "available" && appUpdate.date ? Date.parse(appUpdate.date) : NaN;
+    (appUpdate.status === "available" || appUpdate.status === "ready") && appUpdate.date
+      ? Date.parse(appUpdate.date)
+      : NaN;
   const releaseDate = Number.isNaN(releaseTimestamp)
     ? ""
     : formatDate(Math.floor(releaseTimestamp / 1000));
@@ -2811,24 +2817,25 @@ export function Settings({
                 <b>发现新版本 v{appUpdate.version}</b>
                 <p>
                   {releaseDate ? `发布于 ${releaseDate}。` : ""}
-                  从 GitHub Releases 下载并安装，完成后应用会自动重启。
+                  更新下载失败，点击重新下载，完成后会提醒你重启安装。
                 </p>
                 {appUpdate.body && <UpdateNotes body={appUpdate.body} />}
               </div>
               <button className="btn primary" onClick={onInstallAppUpdate}>
                 <Icon name="download" />
-                下载并安装
+                重新下载
               </button>
             </div>
           )}
           {appUpdate.status === "downloading" && (
             <div className="setrow update-row">
               <div className="s-t">
-                <b>正在下载 v{appUpdate.version}</b>
+                <b>正在后台下载 v{appUpdate.version}</b>
                 <p>
                   {formatSize(appUpdate.downloaded)}
                   {appUpdate.total ? ` / ${formatSize(appUpdate.total)}` : ""}
                   {progress === null ? "" : ` · ${progress}%`}
+                  ，完成后会提醒你重启安装。
                 </p>
                 <div
                   className={`update-progress${progress === null ? " indeterminate" : ""}`}
@@ -2842,6 +2849,22 @@ export function Settings({
                 </div>
               </div>
               <span className="val">{progress === null ? "下载中" : `${progress}%`}</span>
+            </div>
+          )}
+          {appUpdate.status === "ready" && (
+            <div className="setrow update-row">
+              <div className="s-t">
+                <b>新版本 v{appUpdate.version} 已下载完成</b>
+                <p>
+                  {releaseDate ? `发布于 ${releaseDate}。` : ""}
+                  重启应用即可完成安装。
+                </p>
+                {appUpdate.body && <UpdateNotes body={appUpdate.body} />}
+              </div>
+              <button className="btn primary" onClick={onInstallAppUpdate}>
+                <Icon name="sync" />
+                重启并安装
+              </button>
             </div>
           )}
           {appUpdate.status === "installing" && (

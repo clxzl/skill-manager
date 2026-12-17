@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   addSkill,
   addSkillRepo,
@@ -83,7 +82,7 @@ const NAV: { id: View; label: string; icon: IconName; tint: string }[] = [
 ];
 
 const DISMISSED_UPDATE_KEY = "dismissedUpdateVersion";
-const UPDATE_CHECK_INTERVAL = 4 * 60 * 60 * 1000;
+const UPDATE_CHECK_INTERVAL = 10 * 60 * 1000;
 
 export default function App() {
   const [data, setData] = useState<ScanResult | null>(null);
@@ -112,7 +111,11 @@ export default function App() {
     }
   });
   const appUpdateRef = useRef<AppUpdateHandle | null>(null);
-  const appUpdateBusyRef = useRef(false);
+  const appUpdateDismissedRef = useRef(dismissedUpdate);
+  const appCheckingRef = useRef(false);
+  const appDownloadingRef = useRef(false);
+  const appReadyRef = useRef(false);
+  const appInstallingRef = useRef(false);
   const toastTimer = useRef<number | undefined>(undefined);
   const syncingRef = useRef(false);
 
@@ -161,14 +164,77 @@ export default function App() {
     [],
   );
 
+  const downloadAppUpdate = useCallback(
+    async (update: AppUpdateHandle, silent: boolean) => {
+      if (appDownloadingRef.current || appReadyRef.current) return;
+      appDownloadingRef.current = true;
+      let downloaded = 0;
+      let total: number | null = null;
+      setAppUpdate({ status: "downloading", version: update.version, downloaded: 0, total: null });
+      try {
+        await update.download((event) => {
+          if (appUpdateRef.current !== update) return;
+          if (event.event === "Started") {
+            total = event.data.contentLength ?? null;
+            setAppUpdate({
+              status: "downloading",
+              version: update.version,
+              downloaded: 0,
+              total,
+            });
+          } else if (event.event === "Progress") {
+            downloaded += event.data.chunkLength;
+            setAppUpdate({
+              status: "downloading",
+              version: update.version,
+              downloaded,
+              total,
+            });
+          }
+        });
+        if (appUpdateRef.current !== update) return;
+        appReadyRef.current = true;
+        setAppUpdate({
+          status: "ready",
+          version: update.version,
+          date: update.date,
+          body: update.body,
+        });
+        if (appUpdateDismissedRef.current !== update.version) {
+          showToast(`新版本 v${update.version} 已下载完成，重启即可安装`);
+        }
+      } catch (error) {
+        if (appUpdateRef.current !== update) return;
+        setAppUpdate({
+          status: "available",
+          version: update.version,
+          date: update.date,
+          body: update.body,
+        });
+        if (!silent) showToast(`下载更新失败：${String(error)}`);
+      } finally {
+        appDownloadingRef.current = false;
+      }
+    },
+    [showToast],
+  );
+
   const runAppUpdateCheck = useCallback(
     async (silent = false) => {
-      if (appUpdateBusyRef.current) {
+      if (appInstallingRef.current) return;
+      if (appReadyRef.current) {
+        if (!silent) showToast("新版本已下载完成，请重启安装");
+        return;
+      }
+      if (appDownloadingRef.current) {
+        if (!silent) showToast("正在下载更新…");
+        return;
+      }
+      if (appCheckingRef.current) {
         if (!silent) showToast("正在检查更新…");
         return;
       }
-      if (silent && appUpdateRef.current) return;
-      appUpdateBusyRef.current = true;
+      appCheckingRef.current = true;
       if (!silent) setAppUpdate({ status: "checking" });
       try {
         const update = await checkAppUpdate();
@@ -176,37 +242,43 @@ export default function App() {
         appUpdateRef.current = update ?? null;
         if (previous && previous !== update) void previous.close().catch(() => {});
         if (!update) {
+          appReadyRef.current = false;
           setAppUpdate({ status: "latest", checkedAt: Date.now() });
           if (!silent) showToast("当前已是最新版本");
           return;
         }
+        appReadyRef.current = false;
         setAppUpdate({
           status: "available",
           version: update.version,
           date: update.date,
           body: update.body,
         });
-        showToast(
-          silent
-            ? `发现新版本 v${update.version}，请查看更新内容并安装`
-            : `发现新版本 v${update.version}`,
-        );
+        if (!silent) showToast(`发现新版本 v${update.version}，正在后台下载…`);
+        void downloadAppUpdate(update, silent);
       } catch (error) {
         if (silent) {
-          setAppUpdate((prev) => (prev.status === "available" ? prev : { status: "idle" }));
+          setAppUpdate((prev) =>
+            prev.status === "available" ||
+            prev.status === "downloading" ||
+            prev.status === "ready"
+              ? prev
+              : { status: "idle" },
+          );
         } else {
           const message = String(error);
           setAppUpdate({ status: "error", message });
           showToast(`检查更新失败：${message}`);
         }
       } finally {
-        appUpdateBusyRef.current = false;
+        appCheckingRef.current = false;
       }
     },
-    [showToast],
+    [downloadAppUpdate, showToast],
   );
 
   const dismissAppUpdate = useCallback((version: string) => {
+    appUpdateDismissedRef.current = version;
     setDismissedUpdate(version);
     try {
       window.localStorage.setItem(DISMISSED_UPDATE_KEY, version);
@@ -217,35 +289,28 @@ export default function App() {
 
   const installAppUpdate = useCallback(async () => {
     const update = appUpdateRef.current;
-    if (!update || appUpdateBusyRef.current) return;
-    appUpdateBusyRef.current = true;
-    let downloaded = 0;
-    let total: number | null = null;
-    setAppUpdate({ status: "downloading", version: update.version, downloaded: 0, total: null });
+    if (!update || appInstallingRef.current) return;
+    if (!appReadyRef.current) {
+      if (appDownloadingRef.current) return;
+      void downloadAppUpdate(update, false);
+      return;
+    }
+    appInstallingRef.current = true;
+    setAppUpdate({ status: "installing", version: update.version });
     try {
-      await update.downloadAndInstall(
-        (event) => {
-          if (event.event === "Started") {
-            total = event.data.contentLength ?? null;
-            setAppUpdate({ status: "downloading", version: update.version, downloaded: 0, total });
-          } else if (event.event === "Progress") {
-            downloaded += event.data.chunkLength;
-            setAppUpdate({ status: "downloading", version: update.version, downloaded, total });
-          } else {
-            setAppUpdate({ status: "installing", version: update.version });
-          }
-        },
-        { restartAfterInstall: true },
-      );
+      await update.install({ restartAfterInstall: true });
       await relaunchApp();
     } catch (error) {
       const message = String(error);
+      appReadyRef.current = false;
+      appUpdateRef.current = null;
+      void update.close().catch(() => {});
       setAppUpdate({ status: "error", message });
       showToast(`更新失败：${message}`);
     } finally {
-      appUpdateBusyRef.current = false;
+      appInstallingRef.current = false;
     }
-  }, [showToast]);
+  }, [downloadAppUpdate, showToast]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => void runAppUpdateCheck(true), 1500);
@@ -647,11 +712,6 @@ export default function App() {
           const result = await marketPublish(name);
           clearMarketCache();
           showToast(result.direct ? "已发布到技能市场" : "已创建 PR，合并后可见");
-          try {
-            await openUrl(result.url);
-          } catch {
-            showToast(result.direct ? `发布完成：${result.url}` : `PR：${result.url}`);
-          }
         } catch (error) {
           showToast(String(error));
         }
@@ -848,10 +908,13 @@ export default function App() {
   const updateBannerVisible =
     (appUpdate.status === "available" ||
       appUpdate.status === "downloading" ||
+      appUpdate.status === "ready" ||
       appUpdate.status === "installing") &&
     appUpdate.version !== dismissedUpdate;
   const updateReleaseTimestamp =
-    appUpdate.status === "available" && appUpdate.date ? Date.parse(appUpdate.date) : NaN;
+    (appUpdate.status === "available" || appUpdate.status === "ready") && appUpdate.date
+      ? Date.parse(appUpdate.date)
+      : NaN;
   const updateReleaseDate = Number.isNaN(updateReleaseTimestamp)
     ? ""
     : formatDate(Math.floor(updateReleaseTimestamp / 1000));
@@ -892,9 +955,19 @@ export default function App() {
               {item.id === "sync" && !sync?.remote && (
                 <span className="ndot" title="未连接远端" />
               )}
-              {item.id === "settings" && appUpdate.status === "available" && (
-                <span className="ndot update" title={`发现新版本 v${appUpdate.version}`} />
-              )}
+              {item.id === "settings" &&
+                (appUpdate.status === "available" ||
+                  appUpdate.status === "downloading" ||
+                  appUpdate.status === "ready") && (
+                  <span
+                    className="ndot update"
+                    title={
+                      appUpdate.status === "ready"
+                        ? `新版本 v${appUpdate.version} 已下载，等待重启`
+                        : `发现新版本 v${appUpdate.version}`
+                    }
+                  />
+                )}
             </button>
           ))}
         </nav>
@@ -918,23 +991,35 @@ export default function App() {
             </span>
             <div className="update-banner-copy">
               <b>
-                发现新版本 v{appUpdate.version}
-                {appUpdate.status === "available" && updateReleaseDate
+                {appUpdate.status === "ready"
+                  ? `新版本 v${appUpdate.version} 已下载完成`
+                  : appUpdate.status === "downloading"
+                    ? `正在后台下载新版本 v${appUpdate.version}`
+                    : `发现新版本 v${appUpdate.version}`}
+                {(appUpdate.status === "available" || appUpdate.status === "ready") &&
+                updateReleaseDate
                   ? ` · 发布于 ${updateReleaseDate}`
                   : ""}
               </b>
-              {appUpdate.status === "available" &&
-                (appUpdate.body ? (
-                  <UpdateNotes body={appUpdate.body} className="compact" />
-                ) : (
-                  <p>点击「下载并安装」获取新版本，完成后应用会自动重启。</p>
-                ))}
+              {appUpdate.status === "available" && (
+                <>
+                  {appUpdate.body && <UpdateNotes body={appUpdate.body} className="compact" />}
+                  <p>更新下载失败，可以重新下载，下载完成后会提醒你重启安装。</p>
+                </>
+              )}
+              {appUpdate.status === "ready" && (
+                <>
+                  {appUpdate.body && <UpdateNotes body={appUpdate.body} className="compact" />}
+                  <p>更新已在后台下载完成，重启应用即可完成安装。</p>
+                </>
+              )}
               {appUpdate.status === "downloading" && (
                 <>
                   <p>
                     正在下载 {formatSize(appUpdate.downloaded)}
                     {appUpdate.total ? ` / ${formatSize(appUpdate.total)}` : ""}
                     {updateProgress === null ? "" : ` · ${updateProgress}%`}
+                    ，下载完成后会提醒你重启安装
                   </p>
                   <div
                     className={`update-progress${updateProgress === null ? " indeterminate" : ""}`}
@@ -956,7 +1041,18 @@ export default function App() {
               <div className="update-banner-actions">
                 <button className="btn primary" onClick={() => void installAppUpdate()}>
                   <Icon name="download" />
-                  下载并安装
+                  重试下载
+                </button>
+                <button className="btn ghost" onClick={() => dismissAppUpdate(appUpdate.version)}>
+                  稍后
+                </button>
+              </div>
+            )}
+            {appUpdate.status === "ready" && (
+              <div className="update-banner-actions">
+                <button className="btn primary" onClick={() => void installAppUpdate()}>
+                  <Icon name="sync" />
+                  重启并安装
                 </button>
                 <button className="btn ghost" onClick={() => dismissAppUpdate(appUpdate.version)}>
                   稍后
