@@ -1498,6 +1498,25 @@ export function Detail({
   );
 }
 
+const MARKET_CACHE_TTL = 30_000;
+
+interface MarketCacheEntry {
+  catalog: MarketCatalog;
+  fetchedAt: number;
+}
+
+let marketCache: MarketCacheEntry | null = null;
+
+export function clearMarketCache() {
+  marketCache = null;
+}
+
+function stripFrontmatter(source: string): string {
+  const text = source.replace(/^﻿/, "").replace(/\r\n/g, "\n");
+  const match = /^---[ \t]*\n[\s\S]*?\n---[ \t]*(?:\n|$)/.exec(text);
+  return match ? text.slice(match[0].length) : text;
+}
+
 export function MarketView({
   data,
   onInstall,
@@ -1505,8 +1524,11 @@ export function MarketView({
   data: ScanResult;
   onInstall: (name: string) => Promise<boolean>;
 }) {
-  const [catalog, setCatalog] = useState<MarketCatalog | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [catalog, setCatalog] = useState<MarketCatalog | null>(
+    () => marketCache?.catalog ?? null,
+  );
+  const [loading, setLoading] = useState(() => !marketCache);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("*");
@@ -1515,17 +1537,38 @@ export function MarketView({
   const [installing, setInstalling] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
-  const load = () => {
-    setLoading(true);
-    setError(null);
+  const load = (silent = false) => {
+    if (!silent) {
+      setRefreshing(true);
+      if (!marketCache) setLoading(true);
+      setError(null);
+    }
     marketCatalog()
-      .then(setCatalog)
-      .catch((err) => setError(String(err)))
-      .finally(() => setLoading(false));
+      .then((next) => {
+        marketCache = { catalog: next, fetchedAt: Date.now() };
+        setCatalog(next);
+        setError(null);
+      })
+      .catch((err) => {
+        if (!silent) setError(String(err));
+      })
+      .finally(() => {
+        if (!silent) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      });
   };
 
   useEffect(() => {
-    load();
+    const cached = marketCache;
+    if (cached) {
+      setCatalog(cached.catalog);
+      setLoading(false);
+      if (Date.now() - cached.fetchedAt > MARKET_CACHE_TTL) load(true);
+    } else {
+      load();
+    }
   }, []);
 
   useEffect(() => {
@@ -1584,8 +1627,12 @@ export function MarketView({
           </p>
         </div>
         <div className="head-actions">
-          <button className="btn secondary" onClick={load} disabled={loading}>
-            <Icon name="sync" className={loading ? "spin" : undefined} />
+          <button
+            className="btn secondary"
+            onClick={() => load()}
+            disabled={refreshing || (loading && !catalog)}
+          >
+            <Icon name="sync" className={refreshing || loading ? "spin" : undefined} />
             刷新
           </button>
           <label className="search">
@@ -1652,7 +1699,7 @@ export function MarketView({
             <Icon name="warn" />
             <b>市场加载失败</b>
             <p>{error}</p>
-            <button className="btn secondary" onClick={load}>
+            <button className="btn secondary" onClick={() => load()}>
               重试
             </button>
           </div>
@@ -1729,23 +1776,54 @@ export function MarketView({
             if (event.target === event.currentTarget) setSelected(null);
           }}
         >
-          <div className="sheet wide" role="dialog" aria-modal="true" aria-label={selected.name}>
-            <h2>{selected.name}</h2>
-            <p className="sd">
-              {selected.author || "匿名"}
-              {selected.description ? ` · ${selected.description}` : ""}
-            </p>
+          <div
+            className="sheet wide market-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label={selected.name}
+          >
+            <div className="market-detail-head">
+              <SkillIcon
+                skill={selected}
+                index={Math.max(
+                  0,
+                  skills.findIndex((skill) => skill.name === selected.name),
+                )}
+              />
+              <div className="market-detail-title">
+                <h2>{selected.name}</h2>
+                <p className="sd">
+                  {selected.author || "匿名"} · {selected.files.length} 个文件 ·{" "}
+                  {selected.category || "未分类"}
+                </p>
+              </div>
+              <span
+                className={`pill ${installed.has(selected.name) ? "link" : "none"}`}
+              >
+                <Icon name={installed.has(selected.name) ? "check" : "dash"} />
+                {installed.has(selected.name) ? "已安装" : "未安装"}
+              </span>
+            </div>
+            {selected.description && (
+              <p className="market-detail-desc">{selected.description}</p>
+            )}
             <div className="warnbox">
               <Icon name="warn" />
               <span>
                 技能是给 AI Agent 的指令，可能包含脚本或提示注入。安装前请阅读下面的 SKILL.md；更新前会再确认一次。
               </span>
             </div>
-            <pre className="md-preview">
-              {selected.skillMd || "索引中没有 SKILL.md 内容，请在市场仓库查看。"}
-            </pre>
+            <div className="market-detail-doc">
+              {selected.skillMd ? (
+                <Markdown source={stripFrontmatter(selected.skillMd)} />
+              ) : (
+                <p className="market-detail-empty">
+                  索引中没有 SKILL.md 内容，请在市场仓库查看。
+                </p>
+              )}
+            </div>
             {selected.files.length > 0 && (
-              <div className="market-files">
+              <div className="market-files" aria-label="包含的文件">
                 {selected.files.slice(0, 60).map((file) => (
                   <code key={file}>{file}</code>
                 ))}

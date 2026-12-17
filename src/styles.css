@@ -1813,20 +1813,67 @@ svg.i.spin {
   max-height: calc(100vh - 80px);
   overflow: auto;
 }
-.md-preview {
-  margin: 14px 0 0;
-  padding: 12px 14px;
-  max-height: 300px;
+.sheet.market-sheet {
+  width: 720px;
+  max-height: calc(100vh - 80px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.market-detail-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  flex: none;
+}
+.market-detail-title {
+  flex: 1;
+  min-width: 0;
+}
+.market-detail-title h2 {
+  overflow-wrap: anywhere;
+}
+.market-detail-head .pill {
+  flex: none;
+  margin-top: 1px;
+}
+.market-detail-desc {
+  flex: none;
+  margin-top: 12px;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--ink2);
+  overflow-wrap: anywhere;
+}
+.sheet.market-sheet .warnbox {
+  flex: none;
+}
+.sheet.market-sheet .market-files {
+  flex: none;
+}
+.sheet.market-sheet .actions {
+  flex: none;
+}
+.market-detail-doc {
+  flex: 0 1 auto;
+  min-height: 160px;
+  max-height: 46vh;
+  margin-top: 14px;
+  padding: 18px 20px;
   overflow: auto;
   background: var(--surface-2);
   border: 1px solid var(--line2);
-  border-radius: 10px;
-  font-family: inherit;
-  font-size: 12.5px;
+  border-radius: 12px;
+  scrollbar-width: thin;
+}
+.market-detail-doc .md-body code,
+.market-detail-doc .md-code {
+  background: var(--surface);
+}
+.market-detail-empty {
+  font-size: 13px;
   line-height: 1.6;
-  color: var(--ink);
-  white-space: pre-wrap;
-  word-break: break-word;
+  color: var(--ink2);
 }
 .market-files {
   display: flex;

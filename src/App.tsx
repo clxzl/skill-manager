@@ -49,6 +49,7 @@ import {
   Detail,
   Library,
   MarketView,
+  clearMarketCache,
   Settings,
   SyncView,
   Targets,
@@ -644,6 +645,7 @@ export default function App() {
         showToast("正在发布到市场…");
         try {
           const result = await marketPublish(name);
+          clearMarketCache();
           showToast(result.direct ? "已发布到技能市场" : "已创建 PR，合并后可见");
           try {
             await openUrl(result.url);
@@ -668,6 +670,7 @@ export default function App() {
         try {
           const url = await saveMarketRepo(input);
           setMarketRepo(url);
+          clearMarketCache();
           showToast("市场仓库已更新");
         } catch (error) {
           showToast(String(error));

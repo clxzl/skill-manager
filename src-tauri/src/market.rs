@@ -101,6 +101,13 @@ fn truncate_chars(text: &str, max: usize) -> String {
     out
 }
 
+fn is_yaml_block_marker(value: &str) -> bool {
+    matches!(
+        value.trim(),
+        "|" | ">" | "|-" | ">-" | "|+" | ">+"
+    )
+}
+
 fn parse_index(raw: &str) -> Result<Vec<MarketSkill>, AppError> {
     let index: MarketIndex = serde_json::from_str(raw)
         .map_err(|error| AppError::Msg(format!("市场索引格式无效：{error}")))?;
@@ -113,9 +120,23 @@ fn parse_index(raw: &str) -> Result<Vec<MarketSkill>, AppError> {
             if !scan::valid_name(&skill.name) {
                 return None;
             }
-            skill.description = truncate_chars(&skill.description, 400);
-            skill.category = truncate_chars(&skill.category, 60);
-            skill.author = truncate_chars(&skill.author, 80);
+            // 兼容旧索引：description 可能被解析成 YAML 块标量符号（| / >），从 SKILL.md 重新提取
+            let (derived_desc, derived_category, _) = describe_skill(&skill.skill_md);
+            let description = if skill.description.trim().is_empty()
+                || is_yaml_block_marker(&skill.description)
+            {
+                derived_desc
+            } else {
+                normalize_whitespace(&skill.description)
+            };
+            let category = if skill.category.trim().is_empty() {
+                derived_category
+            } else {
+                normalize_whitespace(&skill.category)
+            };
+            skill.description = truncate_chars(&description, 400);
+            skill.category = truncate_chars(&category, 60);
+            skill.author = truncate_chars(&normalize_whitespace(&skill.author), 80);
             skill.skill_md = truncate_chars(&skill.skill_md, MAX_SKILL_MD_CHARS);
             skill.files.truncate(MAX_FILES);
             seen.insert(skill.name.clone()).then_some(skill)
@@ -425,26 +446,146 @@ fn take_chars(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
+fn normalize_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn yaml_unquote(value: &str) -> String {
+    let value = value.trim();
+    if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
+        return value[1..value.len() - 1].replace("''", "'");
+    }
+    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        let inner = &value[1..value.len() - 1];
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch != '\\' {
+                out.push(ch);
+                continue;
+            }
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        }
+        return out;
+    }
+    value.to_string()
+}
+
+/// 解析 frontmatter 文本字段，支持 YAML 块标量（| / >）、引号与多行续写
 fn frontmatter_field(head: &str, key: &str) -> String {
     let prefix = format!("{key}:");
-    head.lines()
-        .map(str::trim)
-        .find(|line| line.starts_with(&prefix))
-        .map(|line| {
-            line[prefix.len()..]
-                .trim()
-                .trim_matches(|c| c == '"' || c == '\'')
-                .to_string()
-        })
-        .unwrap_or_default()
+    let lines: Vec<&str> = head.split('\n').collect();
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with(&prefix) {
+            continue;
+        }
+        let raw = trimmed[prefix.len()..].trim();
+        if is_yaml_block_marker(raw) {
+            let folded = raw.starts_with('>');
+            let mut block: Vec<&str> = Vec::new();
+            let mut indent: Option<usize> = None;
+            for next in lines.iter().skip(index + 1) {
+                if next.trim().is_empty() {
+                    if indent.is_some() {
+                        block.push("");
+                    }
+                    continue;
+                }
+                let current = next.len() - next.trim_start().len();
+                if current == 0 {
+                    break;
+                }
+                let base = *indent.get_or_insert(current);
+                if current < base {
+                    break;
+                }
+                block.push(&next[base..]);
+            }
+            while block.last().is_some_and(|line| line.is_empty()) {
+                block.pop();
+            }
+            let value = if folded {
+                let mut out = String::new();
+                for line in block {
+                    if line.trim().is_empty() {
+                        out.push('\n');
+                    } else {
+                        if !out.is_empty() && !out.ends_with('\n') {
+                            out.push(' ');
+                        }
+                        out.push_str(line.trim());
+                    }
+                }
+                out
+            } else {
+                block.join("\n")
+            };
+            return value.trim().to_string();
+        }
+        if raw.is_empty() {
+            let mut parts: Vec<&str> = Vec::new();
+            for next in lines.iter().skip(index + 1) {
+                if next.trim().is_empty() {
+                    continue;
+                }
+                if next.starts_with(' ') || next.starts_with('\t') {
+                    parts.push(next.trim());
+                } else {
+                    break;
+                }
+            }
+            return parts.join(" ").trim().to_string();
+        }
+        let quote = raw.chars().next().unwrap_or_default();
+        if (quote == '"' || quote == '\'') && !(raw.len() >= 2 && raw.ends_with(quote)) {
+            let mut joined = raw.to_string();
+            for next in lines.iter().skip(index + 1) {
+                let part = next.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                joined.push(' ');
+                joined.push_str(part);
+                if part.ends_with(quote) {
+                    break;
+                }
+            }
+            return yaml_unquote(&joined);
+        }
+        let mut value = yaml_unquote(raw);
+        for next in lines.iter().skip(index + 1) {
+            if next.trim().is_empty() {
+                continue;
+            }
+            if next.starts_with(' ') || next.starts_with('\t') {
+                value.push(' ');
+                value.push_str(next.trim());
+            } else {
+                break;
+            }
+        }
+        return value;
+    }
+    String::new()
 }
 
 fn describe_skill(text: &str) -> (String, String, String) {
     let cleaned = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let normalized = cleaned.replace("\r\n", "\n");
+    let normalized = cleaned.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
-    let (head, body) = if lines.first().copied() == Some("---") {
-        match lines.iter().skip(1).position(|line| *line == "---") {
+    let (head, body) = if lines.first().map(|line| line.trim()) == Some("---") {
+        match lines.iter().skip(1).position(|line| line.trim() == "---") {
             Some(index) => {
                 let end = index + 1;
                 (lines[1..end].join("\n"), lines[end + 1..].to_vec())
@@ -454,16 +595,22 @@ fn describe_skill(text: &str) -> (String, String, String) {
     } else {
         (String::new(), lines)
     };
-    let category = frontmatter_field(&head, "category");
-    let author = frontmatter_field(&head, "author");
-    let mut description = frontmatter_field(&head, "description");
-    if description.is_empty() {
-        description = body
+    let category = normalize_whitespace(&frontmatter_field(&head, "category"));
+    let author = normalize_whitespace(&frontmatter_field(&head, "author"));
+    let mut description = normalize_whitespace(&frontmatter_field(&head, "description"));
+    if description.is_empty() || is_yaml_block_marker(&description) {
+        let fallback = body
             .iter()
             .map(|line| line.trim())
-            .find(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("```"))
-            .unwrap_or("")
-            .to_string();
+            .find(|line| {
+                !line.is_empty()
+                    && !line.starts_with('#')
+                    && !line.starts_with("```")
+                    && !line.starts_with("~~~")
+                    && !line.starts_with("---")
+            })
+            .unwrap_or("");
+        description = normalize_whitespace(fallback);
     }
     (description, category, author)
 }
@@ -942,6 +1089,27 @@ mod tests {
         assert_eq!(skills[0].author, "bob");
         assert_eq!(skills[0].description, "第一行说明");
         assert_eq!(skills[0].files, vec!["SKILL.md"]);
+    }
+
+    #[test]
+    fn parses_multiline_frontmatter_descriptions() {
+        let literal = "---\nname: alpha\ndescription: |\n  第一行说明，\n  触发词：alpha、beta。\ncategory: test\nauthor: \"bob\"\n---\n# Alpha\n";
+        let (desc, category, author) = describe_skill(literal);
+        assert_eq!(desc, "第一行说明， 触发词：alpha、beta。");
+        assert_eq!(category, "test");
+        assert_eq!(author, "bob");
+
+        let folded = "---\ndescription: >-\n  Folded line one\n  folded line two.\n---\nbody";
+        assert_eq!(describe_skill(folded).0, "Folded line one folded line two.");
+
+        let multiline_plain = "---\ndescription: first part\n  second part\n---\nbody";
+        assert_eq!(describe_skill(multiline_plain).0, "first part second part");
+
+        let legacy = parse_index(
+            r##"{"skills":[{"name":"alpha","description":"|","skillMd":"---\nname: alpha\ndescription: |\n  真正的描述\n---\n# Alpha\n"}]}"##,
+        )
+        .unwrap();
+        assert_eq!(legacy[0].description, "真正的描述");
     }
 
     #[test]
