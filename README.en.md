@@ -19,6 +19,7 @@ Built with Tauri 2, React 19, TypeScript, and Rust.
 - **Auto-sync**: optional background sync every 5/10/30/60 minutes (off by default), configured in Settings. Keeps running on schedule while the window is hidden to the tray.
 - **In-app updates**: checks GitHub Releases silently at startup and only notifies you. In **Settings › Software Update** you can check manually, read release notes, and download and install an update; the app restarts when installation finishes.
 - **Credential safety**: access tokens are written only to Windows Credential Manager, never to the config file or logs.
+- **OAuth sign-in**: configure OAuth app credentials under **Settings › OAuth Sign-in**, then sign in with GitHub Device Flow or the Gitee authorization code flow. You can view account status, refresh the Gitee token, and sign out. OAuth tokens are shared by Git sync and the skill market.
 
 ## Download
 

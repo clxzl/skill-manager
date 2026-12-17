@@ -1715,6 +1715,17 @@ svg.i.spin {
 .sheet .actions .btn.ghost {
   margin-right: auto;
 }
+.oauth-code {
+  margin-top: 14px;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--ink);
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: 4px;
+  text-align: center;
+}
 .sheet .actions {
   display: flex;
   justify-content: flex-end;

@@ -15,13 +15,22 @@ import {
   formatSize,
   listSkillDir,
   marketCatalog,
+  oauthGiteeLogin,
+  oauthGiteeRefresh,
+  oauthGithubPoll,
+  oauthGithubStart,
+  oauthLogout,
+  oauthStatus,
   readSkillFile,
   setAutostart,
+  setOAuthApp,
   skillColor,
   skillGlyph,
   type AgentInfo,
   type MarketCatalog,
   type MarketSkill,
+  type OAuthDeviceStart,
+  type OAuthStatus,
   type ScanResult,
   type SkillDirListing,
   type SkillEntry,
@@ -2021,7 +2030,7 @@ export function SyncView({
               <h2>{connected ? "更换远端仓库" : "连接远端仓库"}</h2>
               <p>
                 中央库本身就是 Git 工作区。地址支持 HTTPS、SSH（git@host:path）和 file://。
-                令牌只保存在 Windows 凭据管理器，不会写进仓库或配置。
+                令牌只保存在 Windows 凭据管理器，不会写进仓库或配置。也可在「设置 › OAuth 登录」完成登录后，这里访问令牌留空直接连接。
               </p>
             </div>
             <label className="wide">
@@ -2226,6 +2235,15 @@ export function Settings({
   const remote = sync?.remote ?? null;
   const isHttps = remote?.startsWith("https://") ?? false;
   const [auto, setAuto] = useState<boolean | null>(null);
+  const [oauth, setOauth] = useState<OAuthStatus | null>(null);
+  const [oauthBusy, setOauthBusy] = useState<string | null>(null);
+  const [oauthEdit, setOauthEdit] = useState<"github" | "gitee" | null>(null);
+  const [oauthClientId, setOauthClientId] = useState("");
+  const [oauthSecret, setOauthSecret] = useState("");
+  const [oauthRedirect, setOauthRedirect] = useState("");
+  const [device, setDevice] = useState<OAuthDeviceStart | null>(null);
+  const [oauthLogoutConfirm, setOauthLogoutConfirm] = useState<"github" | "gitee" | null>(null);
+  const githubCancelRef = useRef(false);
   const updateBusy =
     appUpdate.status === "checking" ||
     appUpdate.status === "downloading" ||
@@ -2259,6 +2277,138 @@ export function Settings({
       .then(setAuto)
       .catch(() => setAuto(false));
   }, []);
+
+  useEffect(() => {
+    oauthStatus()
+      .then(setOauth)
+      .catch(() => {});
+  }, []);
+
+  const openOauthConfig = (provider: "github" | "gitee") => {
+    const current = oauth?.[provider];
+    setOauthClientId(current?.clientId ?? "");
+    setOauthSecret("");
+    setOauthRedirect(
+      provider === "gitee"
+        ? current?.redirectUri || "http://127.0.0.1:17890/oauth/callback"
+        : "",
+    );
+    setOauthEdit(provider);
+  };
+
+  const saveOauthConfig = async () => {
+    if (!oauthEdit || oauthBusy) return;
+    setOauthBusy("save");
+    try {
+      const next = await setOAuthApp(
+        oauthEdit,
+        oauthClientId.trim(),
+        oauthSecret.trim(),
+        oauthRedirect.trim(),
+      );
+      setOauth(next);
+      setOauthEdit(null);
+      setOauthSecret("");
+      onToast("OAuth 应用配置已保存");
+    } catch (error) {
+      onToast(String(error));
+    } finally {
+      setOauthBusy((current) => (current === "save" ? null : current));
+    }
+  };
+
+  const loginGithub = async () => {
+    if (oauthBusy) return;
+    if (!oauth?.github.configured) {
+      onToast("请先配置 GitHub OAuth App 的 client_id");
+      return;
+    }
+    setOauthBusy("github");
+    githubCancelRef.current = false;
+    try {
+      const start = await oauthGithubStart();
+      setDevice(start);
+      let wait = start.interval;
+      const deadline = Date.now() + start.expiresIn * 1000;
+      let done: OAuthStatus | null = null;
+      while (!githubCancelRef.current) {
+        if (Date.now() >= deadline) {
+          throw new Error("GitHub 设备授权已过期，请重新登录");
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, wait * 1000));
+        if (githubCancelRef.current) break;
+        const poll = await oauthGithubPoll(start.deviceCode, wait);
+        if (poll.status === "done") {
+          done = poll.oauth;
+          break;
+        }
+        if (poll.interval) wait = poll.interval;
+      }
+      if (done && !githubCancelRef.current) {
+        setOauth(done);
+        onToast(`已登录 GitHub：${done.github.login ?? ""}`);
+      }
+    } catch (error) {
+      if (!githubCancelRef.current) onToast(String(error));
+    } finally {
+      setDevice(null);
+      setOauthBusy((current) => (current === "github" ? null : current));
+    }
+  };
+
+  const cancelGithubLogin = () => {
+    githubCancelRef.current = true;
+    setDevice(null);
+    setOauthBusy((current) => (current === "github" ? null : current));
+  };
+
+  const loginGitee = async () => {
+    if (oauthBusy) return;
+    if (!oauth?.gitee.configured) {
+      onToast("请先配置 Gitee OAuth 应用的 client_id 和 client_secret");
+      return;
+    }
+    setOauthBusy("gitee");
+    try {
+      const next = await oauthGiteeLogin();
+      setOauth(next);
+      onToast(`已登录 Gitee：${next.gitee.login ?? ""}`);
+    } catch (error) {
+      onToast(String(error));
+    } finally {
+      setOauthBusy((current) => (current === "gitee" ? null : current));
+    }
+  };
+
+  const refreshGitee = async () => {
+    if (oauthBusy) return;
+    setOauthBusy("refresh");
+    try {
+      const next = await oauthGiteeRefresh();
+      setOauth(next);
+      onToast("Gitee 令牌已刷新");
+    } catch (error) {
+      onToast(String(error));
+    } finally {
+      setOauthBusy((current) => (current === "refresh" ? null : current));
+    }
+  };
+
+  const confirmOauthLogout = async () => {
+    if (!oauthLogoutConfirm || oauthBusy) return;
+    const provider = oauthLogoutConfirm;
+    setOauthBusy("logout");
+    try {
+      const next = await oauthLogout(provider);
+      setOauth(next);
+      setOauthLogoutConfirm(null);
+      onToast(`已退出 ${provider === "github" ? "GitHub" : "Gitee"}`);
+    } catch (error) {
+      onToast(String(error));
+    } finally {
+      setOauthBusy((current) => (current === "logout" ? null : current));
+    }
+  };
 
   const toggleAuto = async () => {
     const next = !auto;
@@ -2357,7 +2507,7 @@ export function Settings({
           <div className="setrow">
             <div className="s-t">
               <b>市场仓库</b>
-              <p>GitHub / Gitee 仓库，main（Gitee 兼容 master）分支的 index.json 为市场索引；发布到 GitHub 时有推送权限会直接提交到默认分支，否则创建 PR。</p>
+              <p>GitHub / Gitee 仓库，main（Gitee 兼容 master）分支的 index.json 为市场索引；发布到 GitHub 时有推送权限会直接提交到默认分支，否则创建 PR；发布到 Gitee 时直接提交默认分支并自动更新 index.json。</p>
             </div>
             <span className="val">
               <code>{marketRepo ? marketRepo.replace(/^https:\/\//, "") : "—"}</code>
@@ -2451,6 +2601,113 @@ export function Settings({
         </section>
         <section className="group">
           <div className="group-head">
+            <b>OAuth 登录</b>
+            <span>同步与市场共用令牌</span>
+          </div>
+          <div className="setrow">
+            <div className="s-t">
+              <b>GitHub</b>
+              <p>
+                {oauth
+                  ? oauth.github.configured
+                    ? `已配置 OAuth App（${oauth.github.clientId}），登录时使用 Device Flow。`
+                    : "未配置 OAuth App；点击「配置」填写 client_id，并在 GitHub 应用设置中开启 Device Flow。"
+                  : "正在读取 OAuth 状态…"}
+              </p>
+            </div>
+            <span className="val">
+              {oauth?.github.loggedIn
+                ? `已登录：${oauth.github.login ?? "未知"}`
+                : "未登录"}
+            </span>
+            <div className="hero-actions">
+              <button
+                className="btn secondary"
+                onClick={() => openOauthConfig("github")}
+                disabled={oauthBusy !== null}
+              >
+                配置
+              </button>
+              {oauth?.github.loggedIn ? (
+                <button
+                  className="btn ghost"
+                  onClick={() => setOauthLogoutConfirm("github")}
+                  disabled={oauthBusy !== null}
+                >
+                  退出登录
+                </button>
+              ) : (
+                <button
+                  className="btn secondary"
+                  onClick={() => void loginGithub()}
+                  disabled={oauthBusy !== null || !oauth?.github.configured}
+                >
+                  {oauthBusy === "github" ? "登录中…" : "登录"}
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="setrow">
+            <div className="s-t">
+              <b>Gitee</b>
+              <p>
+                {oauth
+                  ? oauth.gitee.configured
+                    ? `回调地址：${oauth.gitee.redirectUri}。请确保 OAuth 应用登记的回调地址一致。`
+                    : "未配置 OAuth 应用；点击「配置」填写 client_id、client_secret 和本机回调地址。"
+                  : "正在读取 OAuth 状态…"}
+              </p>
+            </div>
+            <span className="val">
+              {oauth?.gitee.loggedIn
+                ? `已登录：${oauth.gitee.login ?? "未知"}${
+                    oauth.gitee.expired
+                      ? "（令牌已过期）"
+                      : oauth.gitee.expiresAt
+                        ? `（${formatDate(oauth.gitee.expiresAt)} 到期）`
+                        : ""
+                  }`
+                : "未登录"}
+            </span>
+            <div className="hero-actions">
+              <button
+                className="btn secondary"
+                onClick={() => openOauthConfig("gitee")}
+                disabled={oauthBusy !== null}
+              >
+                配置
+              </button>
+              {oauth?.gitee.loggedIn && (
+                <button
+                  className="btn ghost"
+                  onClick={() => void refreshGitee()}
+                  disabled={oauthBusy !== null}
+                >
+                  {oauthBusy === "refresh" ? "刷新中…" : "刷新令牌"}
+                </button>
+              )}
+              {oauth?.gitee.loggedIn ? (
+                <button
+                  className="btn ghost"
+                  onClick={() => setOauthLogoutConfirm("gitee")}
+                  disabled={oauthBusy !== null}
+                >
+                  退出登录
+                </button>
+              ) : (
+                <button
+                  className="btn secondary"
+                  onClick={() => void loginGitee()}
+                  disabled={oauthBusy !== null || !oauth?.gitee.configured}
+                >
+                  {oauthBusy === "gitee" ? "登录中…" : "登录"}
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
+        <section className="group">
+          <div className="group-head">
             <b>软件更新</b>
           </div>
           <div className="setrow">
@@ -2524,6 +2781,143 @@ export function Settings({
         同步不会强推；拉取与推送冲突时会停止，交给你在 Git 中解决。
       </p>
       <div style={{ height: 26 }} />
+      {oauthEdit && (
+        <div
+          className="overlay show"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && oauthBusy !== "save") setOauthEdit(null);
+          }}
+        >
+          <div
+            className="sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label={oauthEdit === "github" ? "配置 GitHub OAuth App" : "配置 Gitee OAuth 应用"}
+          >
+            <h2>{oauthEdit === "github" ? "配置 GitHub OAuth App" : "配置 Gitee OAuth 应用"}</h2>
+            <p className="sd">
+              {oauthEdit === "github"
+                ? "在 GitHub Settings › Developer settings › OAuth Apps 创建应用，并勾选 Enable Device Flow。只需填写 Client ID，令牌保存在系统凭据管理器。"
+                : "在 Gitee 设置 › 第三方应用 创建 OAuth 应用，并登记与下方一致的回调地址。Client Secret 与令牌保存在系统凭据管理器。"}
+            </p>
+            <div className="sync-form" style={{ marginTop: 14, gridTemplateColumns: "1fr" }}>
+              <label>
+                Client ID
+                <input
+                  value={oauthClientId}
+                  onChange={(event) => setOauthClientId(event.currentTarget.value)}
+                  placeholder="OAuth 应用的 Client ID"
+                  spellCheck={false}
+                  autoFocus
+                />
+              </label>
+              {oauthEdit === "gitee" && (
+                <>
+                  <label>
+                    Client Secret
+                    <input
+                      type="password"
+                      value={oauthSecret}
+                      onChange={(event) => setOauthSecret(event.currentTarget.value)}
+                      placeholder={
+                        oauth?.gitee.hasSecret ? "留空则沿用已保存的密钥" : "OAuth 应用的 Client Secret"
+                      }
+                      autoComplete="off"
+                    />
+                  </label>
+                  <label>
+                    回调地址
+                    <input
+                      value={oauthRedirect}
+                      onChange={(event) => setOauthRedirect(event.currentTarget.value)}
+                      placeholder="http://127.0.0.1:17890/oauth/callback"
+                      spellCheck={false}
+                    />
+                  </label>
+                </>
+              )}
+            </div>
+            <div className="actions">
+              <button
+                className="btn secondary"
+                onClick={() => setOauthEdit(null)}
+                disabled={oauthBusy === "save"}
+              >
+                取消
+              </button>
+              <button
+                className="btn primary"
+                onClick={() => void saveOauthConfig()}
+                disabled={oauthBusy === "save"}
+              >
+                {oauthBusy === "save" ? "保存中…" : "保存"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {device && (
+        <div className="overlay show">
+          <div className="sheet" role="dialog" aria-modal="true" aria-label="GitHub 设备登录">
+            <h2>GitHub 设备登录</h2>
+            <p className="sd">
+              浏览器已打开 GitHub 授权页面。请在页面中输入下面的设备码并完成授权，完成后此窗口会自动关闭。
+            </p>
+            <div className="oauth-code">{device.userCode}</div>
+            <p className="sd" style={{ marginTop: 10 }}>
+              如果浏览器没有自动打开，请访问 <code>{device.verificationUri}</code>。
+            </p>
+            <div className="actions">
+              <button className="btn secondary" onClick={cancelGithubLogin}>
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {oauthBusy === "gitee" && (
+        <div className="overlay show">
+          <div className="sheet" role="dialog" aria-modal="true" aria-label="等待 Gitee 授权">
+            <h2>等待 Gitee 授权</h2>
+            <p className="sd">
+              浏览器已打开 Gitee 授权页面，请使用要连接的账号点击「同意授权」。完成后窗口会自动关闭，超时时间 3 分钟。
+            </p>
+          </div>
+        </div>
+      )}
+      {oauthLogoutConfirm && (
+        <div
+          className="overlay show"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && oauthBusy !== "logout") {
+              setOauthLogoutConfirm(null);
+            }
+          }}
+        >
+          <div className="sheet" role="dialog" aria-modal="true" aria-label="退出 OAuth 登录">
+            <h2>退出 {oauthLogoutConfirm === "github" ? "GitHub" : "Gitee"} OAuth 登录？</h2>
+            <p className="sd">
+              会从系统凭据管理器移除 OAuth 令牌并清除 Git 凭据；如果同步远端依赖该账号，需要重新登录或填写访问令牌。
+            </p>
+            <div className="actions">
+              <button
+                className="btn secondary"
+                onClick={() => setOauthLogoutConfirm(null)}
+                disabled={oauthBusy === "logout"}
+              >
+                取消
+              </button>
+              <button
+                className="btn primary"
+                onClick={() => void confirmOauthLogout()}
+                disabled={oauthBusy === "logout"}
+              >
+                {oauthBusy === "logout" ? "退出中…" : "退出登录"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

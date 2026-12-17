@@ -630,14 +630,15 @@ export default function App() {
   };
 
   const publishToMarket = (name: string) => {
-    if (marketRepo.startsWith("https://gitee.com/")) {
-      showToast("Gitee 市场暂不支持应用内发布，请手动复制技能目录并更新 index.json");
-      return;
-    }
+    const gitee = marketRepo.startsWith("https://gitee.com/");
     setSheet({
       title: `发布 ${name} 到技能市场？`,
-      desc: "技能文件会直接提交到市场仓库的默认分支，发布后其他人即可在「技能市场」安装；没有推送权限时仍会创建 Pull Request。",
-      warn: "需要 GitHub 访问令牌（复用「同步」页保存在凭据管理器里的凭据，需 repo 权限）。符号链接与 .skill-source.json 不会上传。",
+      desc: gitee
+        ? "技能文件会直接提交到 Gitee 市场仓库的默认分支，并自动重建 index.json，发布后其他人即可在「技能市场」安装。"
+        : "技能文件会直接提交到市场仓库的默认分支，发布后其他人即可在「技能市场」安装；没有推送权限时仍会创建 Pull Request。",
+      warn: gitee
+        ? "复用系统凭据管理器里保存的 gitee.com 账号，需要对市场仓库的推送权限。符号链接与 .skill-source.json 不会上传。"
+        : "需要 GitHub 访问令牌（复用「同步」页保存在凭据管理器里的凭据，需 repo 权限）。符号链接与 .skill-source.json 不会上传。",
       confirmLabel: "直接发布",
       onConfirm: async () => {
         showToast("正在发布到市场…");

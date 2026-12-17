@@ -111,6 +111,37 @@ export interface MarketPublishResult {
   direct: boolean;
 }
 
+export interface OAuthProviderStatus {
+  configured: boolean;
+  clientId: string;
+  hasSecret: boolean;
+  redirectUri: string;
+  loggedIn: boolean;
+  login: string | null;
+  name: string | null;
+  expiresAt: number | null;
+  expired: boolean;
+}
+
+export interface OAuthStatus {
+  github: OAuthProviderStatus;
+  gitee: OAuthProviderStatus;
+}
+
+export interface OAuthDeviceStart {
+  deviceCode: string;
+  userCode: string;
+  verificationUri: string;
+  expiresIn: number;
+  interval: number;
+}
+
+export interface OAuthGithubPoll {
+  status: "pending" | "done";
+  interval: number | null;
+  oauth: OAuthStatus | null;
+}
+
 export interface SyncCommit {
   hash: string;
   message: string;
@@ -178,6 +209,26 @@ export const setMarketRepo = (repo: string) => invoke<string>("set_market_repo",
 export const marketInstall = (skill: string) => invoke<ScanResult>("market_install", { skill });
 export const marketPublish = (skill: string) =>
   invoke<MarketPublishResult>("market_publish", { skill });
+export const oauthStatus = () => invoke<OAuthStatus>("oauth_status");
+export const setOAuthApp = (
+  provider: "github" | "gitee",
+  clientId: string,
+  clientSecret: string,
+  redirectUri: string,
+) =>
+  invoke<OAuthStatus>("set_oauth_app", {
+    provider,
+    clientId,
+    clientSecret,
+    redirectUri,
+  });
+export const oauthGithubStart = () => invoke<OAuthDeviceStart>("oauth_github_start");
+export const oauthGithubPoll = (deviceCode: string, interval: number) =>
+  invoke<OAuthGithubPoll>("oauth_github_poll", { deviceCode, interval });
+export const oauthGiteeLogin = () => invoke<OAuthStatus>("oauth_gitee_login");
+export const oauthGiteeRefresh = () => invoke<OAuthStatus>("oauth_gitee_refresh");
+export const oauthLogout = (provider: "github" | "gitee") =>
+  invoke<OAuthStatus>("oauth_logout", { provider });
 export const autostartEnabled = () => isEnabled();
 export const setAutostart = (on: boolean) => (on ? enable() : disable());
 export const currentAppVersion = () => getVersion();

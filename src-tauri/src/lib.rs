@@ -1,4 +1,5 @@
 mod market;
+mod oauth;
 mod scan;
 mod sync;
 mod upstream;
@@ -42,6 +43,8 @@ struct Config {
     credential: bool,
     #[serde(default)]
     market_repo: String,
+    #[serde(default)]
+    oauth: oauth::OAuthConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     libraries: BTreeMap<PathBuf, BTreeMap<String, scan::SkillOrganization>>,
 }
@@ -143,6 +146,7 @@ fn load_config(path: &Path, default_root: &Path) -> Config {
             remote_user: None,
             credential: false,
             market_repo: String::new(),
+            oauth: oauth::OAuthConfig::default(),
             libraries: BTreeMap::new(),
         })
 }
@@ -338,6 +342,132 @@ fn market_publish(skill: String, state: State<AppState>) -> Result<market::Publi
     market::publish(&state.root(), &skill, &state.market_repo())
 }
 
+#[tauri::command]
+fn oauth_status(state: State<AppState>) -> oauth::OAuthStatus {
+    oauth::status(&state.config.lock().unwrap().oauth)
+}
+
+#[tauri::command]
+fn set_oauth_app(
+    provider: String,
+    client_id: String,
+    client_secret: String,
+    redirect_uri: String,
+    state: State<AppState>,
+) -> Result<oauth::OAuthStatus, AppError> {
+    let provider = provider.trim().to_lowercase();
+    let client_id = client_id.trim().to_string();
+    match provider.as_str() {
+        "github" => {
+            if client_id.is_empty() {
+                return Err(AppError::Msg("请填写 GitHub OAuth App 的 client_id".into()));
+            }
+            state.edit_config(|config| {
+                config.oauth.github_client_id = client_id;
+                Ok(())
+            })?;
+        }
+        "gitee" => {
+            if client_id.is_empty() {
+                return Err(AppError::Msg("请填写 Gitee OAuth 应用的 client_id".into()));
+            }
+            let redirect = redirect_uri.trim();
+            let redirect = if redirect.is_empty() {
+                oauth::DEFAULT_GITEE_REDIRECT_URI.to_string()
+            } else {
+                redirect.to_string()
+            };
+            oauth::validate_redirect_uri(&redirect)?;
+            let secret = client_secret.trim();
+            if !secret.is_empty() {
+                oauth::save_gitee_secret(secret)?;
+            }
+            if !oauth::has_gitee_secret() {
+                return Err(AppError::Msg("请填写 Gitee OAuth 应用的 client_secret".into()));
+            }
+            state.edit_config(|config| {
+                config.oauth.gitee_client_id = client_id;
+                config.oauth.gitee_redirect_uri = redirect;
+                Ok(())
+            })?;
+        }
+        _ => return Err(AppError::Msg("未知的 OAuth 平台".into())),
+    }
+    Ok(oauth::status(&state.config.lock().unwrap().oauth))
+}
+
+#[tauri::command(async)]
+fn oauth_github_start(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+) -> Result<oauth::DeviceStart, AppError> {
+    use tauri_plugin_opener::OpenerExt;
+    let client_id = state.config.lock().unwrap().oauth.github_client_id.clone();
+    let start = oauth::github_start(&client_id)?;
+    app.opener()
+        .open_url(start.verification_uri.clone(), None::<&str>)
+        .map_err(|error| AppError::Msg(format!("无法打开浏览器：{error}")))?;
+    Ok(start)
+}
+
+#[tauri::command(async)]
+fn oauth_github_poll(
+    device_code: String,
+    interval: u64,
+    state: State<AppState>,
+) -> Result<oauth::GithubPoll, AppError> {
+    let config = state.config.lock().unwrap().oauth.clone();
+    oauth::github_poll(&config, &device_code, interval)
+}
+
+#[tauri::command(async)]
+fn oauth_gitee_login(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+) -> Result<oauth::OAuthStatus, AppError> {
+    use tauri_plugin_opener::OpenerExt;
+    let config = state.config.lock().unwrap().oauth.clone();
+    oauth::gitee_login(&config, |url| {
+        app.opener()
+            .open_url(url, None::<&str>)
+            .map_err(|error| AppError::Msg(format!("无法打开浏览器：{error}")))
+    })?;
+    Ok(oauth::status(&state.config.lock().unwrap().oauth))
+}
+
+#[tauri::command(async)]
+fn oauth_gitee_refresh(state: State<AppState>) -> Result<oauth::OAuthStatus, AppError> {
+    let config = state.config.lock().unwrap().oauth.clone();
+    oauth::gitee_refresh(&config)?;
+    Ok(oauth::status(&config))
+}
+
+#[tauri::command]
+fn oauth_logout(
+    provider: String,
+    state: State<AppState>,
+) -> Result<oauth::OAuthStatus, AppError> {
+    let provider = provider.trim().to_lowercase();
+    let host = match provider.as_str() {
+        "github" => "https://github.com",
+        "gitee" => "https://gitee.com",
+        _ => return Err(AppError::Msg("未知的 OAuth 平台".into())),
+    };
+    let remote = sync::status(&state.root()).remote;
+    oauth::logout(&provider)?;
+    state.edit_config(|config| {
+        if remote
+            .as_deref()
+            .is_some_and(|remote| remote.starts_with(host))
+        {
+            config.credential = false;
+            config.remote_user = None;
+        }
+        Ok(())
+    })?;
+    Ok(oauth::status(&state.config.lock().unwrap().oauth))
+}
+
 #[tauri::command(async)]
 fn sync_status(state: State<AppState>) -> SyncStatus {
     let status = sync::status(&state.root());
@@ -504,7 +634,14 @@ pub fn run() {
             get_market_repo,
             set_market_repo,
             market_install,
-            market_publish
+            market_publish,
+            oauth_status,
+            set_oauth_app,
+            oauth_github_start,
+            oauth_github_poll,
+            oauth_gitee_login,
+            oauth_gitee_refresh,
+            oauth_logout
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

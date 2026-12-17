@@ -312,21 +312,21 @@ fn credential_store(url: &str, username: &str, token: &str) -> Result<(), AppErr
     Ok(())
 }
 
+/// 将 OAuth 登录得到的令牌写入系统凭据管理器，供 Git 克隆/推送与市场发布复用
+pub(crate) fn store_credential(url: &str, username: &str, token: &str) -> Result<(), AppError> {
+    credential_store(url, username, token)
+}
+
+/// 退出登录时从系统凭据管理器移除令牌
+pub(crate) fn remove_credential(url: &str, username: &str) -> Result<(), AppError> {
+    credential("reject", url, username, None).map(|_| ())
+}
+
 fn credential_saved(url: &str) -> bool {
     credential("fill", url, "", None).is_ok_and(|out| {
         out.lines()
             .any(|line| line.starts_with("password=") && line.len() > "password=".len())
     })
-}
-
-/// 读取系统凭据管理器里某个站点保存的令牌，没有则返回 None
-pub(crate) fn credential_token(url: &str) -> Option<String> {
-    let out = credential("fill", url, "", None).ok()?;
-    let token = out
-        .lines()
-        .find_map(|line| line.strip_prefix("password="))
-        .map(|value| value.trim().to_string())?;
-    (!token.is_empty()).then_some(token)
 }
 
 /// 从系统凭据管理器读取 github.com 的访问令牌，用于市场发布 API

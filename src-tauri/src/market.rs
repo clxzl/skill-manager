@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -155,85 +156,16 @@ fn fetch_text(agent: &ureq::Agent, url: &str) -> Result<String, FetchError> {
     }
 }
 
-fn valid_gitee_branch(branch: &str) -> bool {
-    !branch.is_empty()
-        && branch.len() <= 120
-        && !branch.contains("..")
-        && branch
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
-}
-
-fn fetch_gitee_index_with_token(
-    agent: &ureq::Agent,
-    owner: &str,
-    name: &str,
-    token: &str,
-) -> Result<String, AppError> {
-    let base = format!("https://gitee.com/api/v5/repos/{owner}/{name}");
-    let info = match fetch_text(agent, &format!("{base}?access_token={token}")) {
-        Ok(text) => text,
-        Err(FetchError::Status(code)) => {
-            return Err(AppError::Msg(format!(
-                "读取 Gitee 仓库信息失败：HTTP {code}（请检查凭据是否有该仓库权限，或仓库地址是否正确）"
-            )));
-        }
-        Err(FetchError::Transport(_)) => {
-            return Err(AppError::Msg("无法连接 Gitee".into()));
-        }
-        Err(FetchError::TooLarge) => return Err(AppError::Msg("市场索引过大".into())),
-        Err(FetchError::Io(error)) => return Err(AppError::Msg(error)),
-    };
-    let branch = serde_json::from_str::<Value>(&info)
-        .ok()
-        .and_then(|value| value["default_branch"].as_str().map(str::to_string))
-        .filter(|branch| valid_gitee_branch(branch))
-        .unwrap_or_else(|| INDEX_BRANCH.to_string());
-    let url = format!("{base}/contents/index.json?ref={branch}&access_token={token}");
-    let body = match fetch_text(agent, &url) {
-        Ok(text) => text,
-        Err(FetchError::Status(404)) => {
-            return Err(AppError::Msg(
-                "Gitee 市场仓库还没有 index.json，请确认已推送到默认分支".into(),
-            ));
-        }
-        Err(FetchError::Status(code)) => {
-            return Err(AppError::Msg(format!("读取 Gitee 市场索引失败：HTTP {code}")));
-        }
-        Err(FetchError::Transport(_)) => {
-            return Err(AppError::Msg("无法连接 Gitee".into()));
-        }
-        Err(FetchError::TooLarge) => return Err(AppError::Msg("市场索引过大".into())),
-        Err(FetchError::Io(error)) => return Err(AppError::Msg(error)),
-    };
-    let value: Value = serde_json::from_str(&body)
-        .map_err(|error| AppError::Msg(format!("Gitee 返回的索引格式无效：{error}")))?;
-    let content = value["content"]
-        .as_str()
-        .ok_or_else(|| AppError::Msg("Gitee 返回的索引缺少内容".into()))?;
-    let cleaned: String = content.chars().filter(|c| !c.is_whitespace()).collect();
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(cleaned)
-        .map_err(|error| AppError::Msg(format!("Gitee 索引解码失败：{error}")))?;
-    if bytes.len() as u64 > MAX_INDEX_BYTES {
-        return Err(AppError::Msg("市场索引过大".into()));
-    }
-    String::from_utf8(bytes).map_err(|_| AppError::Msg("Gitee 索引不是有效的 UTF-8 文本".into()))
-}
-
-fn fetch_gitee_index(owner: &str, name: &str) -> Result<String, AppError> {
+/// Gitee 公开仓库先走 raw 快速读取；私有或空仓库回退到 Git 浅克隆（复用系统凭据管理器）
+fn fetch_gitee_index(repo: &str, owner: &str, name: &str) -> Result<String, AppError> {
     let agent = http_agent();
-    let mut failure = String::from("未找到 index.json");
     for branch in [INDEX_BRANCH, "master"] {
         let url = format!("https://gitee.com/{owner}/{name}/raw/{branch}/index.json");
         match fetch_text(&agent, &url) {
             Ok(text) => return Ok(text),
-            Err(FetchError::Status(404)) => {
-                failure = "默认分支 main/master 上都没有 index.json".into();
-            }
+            Err(FetchError::Status(403 | 404)) => {}
             Err(FetchError::Status(code)) => {
-                failure = format!("HTTP {code}");
-                break;
+                return Err(AppError::Msg(format!("读取 Gitee 市场索引失败：HTTP {code}")));
             }
             Err(FetchError::Transport(error)) => {
                 return Err(AppError::Msg(format!("无法连接 Gitee：{error}")));
@@ -242,18 +174,28 @@ fn fetch_gitee_index(owner: &str, name: &str) -> Result<String, AppError> {
             Err(FetchError::Io(error)) => return Err(AppError::Msg(error)),
         }
     }
-    if let Some(token) = sync::credential_token(GITEE_HOST) {
-        return fetch_gitee_index_with_token(&agent, owner, name, &token);
-    }
-    Err(AppError::Msg(format!(
-        "读取 Gitee 市场索引失败（{failure}）。请确认仓库地址正确且包含 index.json；私有仓库需先在「同步」页连接 Gitee 仓库并保存访问令牌"
-    )))
+    let clone = upstream::clone_shallow(repo)?;
+    let result = (|| {
+        let path = clone.join("index.json");
+        let meta = fs::metadata(&path).map_err(|_| {
+            AppError::Msg(
+                "市场仓库还没有 index.json，请先在「技能库」中发布技能，或按市场模板推送初始内容".into(),
+            )
+        })?;
+        if meta.len() > MAX_INDEX_BYTES {
+            return Err(AppError::Msg("市场索引过大".into()));
+        }
+        fs::read_to_string(&path)
+            .map_err(|error| AppError::Msg(format!("读取市场索引失败：{error}")))
+    })();
+    let _ = fs::remove_dir_all(&clone);
+    result
 }
 
 pub fn catalog(repo_input: &str) -> Result<MarketCatalog, AppError> {
     let (repo, owner, name) = normalize_repo(repo_input)?;
     let text = if repo.starts_with(GITEE_HOST) {
-        fetch_gitee_index(&owner, &name)?
+        fetch_gitee_index(&repo, &owner, &name)?
     } else {
         let url = format!("https://raw.githubusercontent.com/{owner}/{name}/{INDEX_BRANCH}/index.json");
         let response = http_agent().get(&url).call();
@@ -409,14 +351,313 @@ fn ensure_fork(api: &GitHub, owner: &str, repo: &str, login: &str) -> Result<Str
     )))
 }
 
+fn git_command() -> Command {
+    let mut command = Command::new("git");
+    command
+        .args(["-c", "credential.helper=", "-c", "credential.helper=manager"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+fn git_output(dir: &Path, args: &[&str]) -> Result<Output, AppError> {
+    git_command()
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| AppError::Msg("未找到 Git，请先安装 Git for Windows".into()))
+}
+
+fn git_last_line(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .unwrap_or("Git 命令失败")
+        .to_string()
+}
+
+fn git_run(dir: &Path, args: &[&str]) -> Result<String, AppError> {
+    let out = git_output(dir, args)?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(AppError::Msg(git_last_line(&out)))
+    }
+}
+
+fn git_identity(root: &Path) -> (String, String) {
+    let name = git_run(root, &["config", "user.name"])
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "Skill Manager".into());
+    let email = git_run(root, &["config", "user.email"])
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "skill-manager@localhost".into());
+    (name, email)
+}
+
+fn git_log_author(repo_dir: &Path, skill: &str) -> Option<String> {
+    let output = git_output(
+        repo_dir,
+        &["log", "-1", "--format=%an", "--", &format!("skills/{skill}")],
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let author = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!author.is_empty()).then_some(author)
+}
+
+fn take_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+fn frontmatter_field(head: &str, key: &str) -> String {
+    let prefix = format!("{key}:");
+    head.lines()
+        .map(str::trim)
+        .find(|line| line.starts_with(&prefix))
+        .map(|line| {
+            line[prefix.len()..]
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+fn describe_skill(text: &str) -> (String, String, String) {
+    let cleaned = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let normalized = cleaned.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let (head, body) = if lines.first().copied() == Some("---") {
+        match lines.iter().skip(1).position(|line| *line == "---") {
+            Some(index) => {
+                let end = index + 1;
+                (lines[1..end].join("\n"), lines[end + 1..].to_vec())
+            }
+            None => (String::new(), lines),
+        }
+    } else {
+        (String::new(), lines)
+    };
+    let category = frontmatter_field(&head, "category");
+    let author = frontmatter_field(&head, "author");
+    let mut description = frontmatter_field(&head, "description");
+    if description.is_empty() {
+        description = body
+            .iter()
+            .map(|line| line.trim())
+            .find(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("```"))
+            .unwrap_or("")
+            .to_string();
+    }
+    (description, category, author)
+}
+
+const INDEX_SKIP: [&str; 4] = [".git", ".skill-source.json", ".DS_Store", "Thumbs.db"];
+
+fn collect_market_files(
+    base: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), AppError> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|error| AppError::Msg(format!("读取市场目录失败：{error}")))?
+        .flatten()
+        .collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let file_name = entry.file_name();
+        if INDEX_SKIP.contains(&file_name.to_string_lossy().as_ref()) {
+            continue;
+        }
+        let kind = entry
+            .file_type()
+            .map_err(|error| AppError::Msg(format!("读取市场文件失败：{error}")))?;
+        let path = entry.path();
+        if kind.is_symlink() {
+            return Err(AppError::Msg(format!(
+                "市场仓库不允许符号链接：{}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            )));
+        }
+        if kind.is_dir() {
+            collect_market_files(base, &path, out)?;
+        } else if kind.is_file() {
+            let relative = path
+                .strip_prefix(base)
+                .map(|item| item.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            out.push((relative, path));
+        }
+    }
+    Ok(())
+}
+
+/// 按 market-template/scripts/build-index.mjs 的规则重建市场索引
+fn build_market_index(repo_dir: &Path, fallback_author: &str) -> Result<(), AppError> {
+    let skills_dir = repo_dir.join("skills");
+    let mut skills = Vec::new();
+    if skills_dir.is_dir() {
+        let mut dirs: Vec<_> = fs::read_dir(&skills_dir)
+            .map_err(|error| AppError::Msg(format!("读取市场技能目录失败：{error}")))?
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        dirs.sort_by_key(|entry| entry.file_name());
+        for entry in dirs {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let dir = entry.path();
+            if !dir.join("SKILL.md").is_file() {
+                return Err(AppError::Msg(format!("skills/{name} 缺少 SKILL.md")));
+            }
+            let mut files = Vec::new();
+            collect_market_files(&dir, &dir, &mut files)?;
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            if files.len() > MAX_FILES {
+                return Err(AppError::Msg(format!(
+                    "{name} 文件数超过 {MAX_FILES} 个上限"
+                )));
+            }
+            let mut total = 0u64;
+            for (_, path) in &files {
+                total += fs::metadata(path)
+                    .map_err(|error| AppError::Msg(format!("读取 {name} 文件信息失败：{error}")))?
+                    .len();
+            }
+            if total > MAX_TOTAL_BYTES {
+                return Err(AppError::Msg(format!("{name} 总大小超过 5 MB 上限")));
+            }
+            let text = fs::read_to_string(dir.join("SKILL.md"))
+                .map_err(|error| AppError::Msg(format!("读取 {name}/SKILL.md 失败：{error}")))?;
+            let (description, category, mut author) = describe_skill(&text);
+            if author.is_empty() {
+                author = git_log_author(repo_dir, &name)
+                    .unwrap_or_else(|| fallback_author.to_string());
+            }
+            skills.push(MarketSkill {
+                name,
+                description: take_chars(&description, 400),
+                category: take_chars(&category, 60),
+                author: take_chars(&author, 80),
+                skill_md: take_chars(&text, MAX_SKILL_MD_CHARS),
+                files: files.into_iter().map(|(relative, _)| relative).collect(),
+            });
+        }
+    }
+    let index = json!({ "skills": skills });
+    let mut raw = serde_json::to_string_pretty(&index)?;
+    raw.push('\n');
+    fs::write(repo_dir.join("index.json"), raw)?;
+    Ok(())
+}
+
+fn gitee_push_error(output: &Output) -> AppError {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = git_last_line(output);
+    if stderr.contains("non-fast-forward") || stderr.contains("fetch first") || stderr.contains("rejected") {
+        AppError::Msg(format!(
+            "推送失败：市场仓库有新的提交，请稍后重新发布（{line}）"
+        ))
+    } else if stderr.contains("Authentication failed")
+        || stderr.contains("could not read Username")
+        || stderr.contains("terminal prompts disabled")
+        || stderr.contains("403")
+        || stderr.contains("404")
+    {
+        AppError::Msg(format!(
+            "推送 Gitee 市场失败：请确认系统凭据管理器里的 gitee.com 账号有该仓库的推送权限（{line}）"
+        ))
+    } else {
+        AppError::Msg(format!("推送 Gitee 市场失败：{line}"))
+    }
+}
+
+/// Gitee 市场通过 Git 直接提交默认分支，并重建 index.json（Gitee 上不运行 GitHub Action）
+fn publish_gitee(
+    root: &Path,
+    skill: &str,
+    repo_url: &str,
+    owner: &str,
+    repo: &str,
+    payload: &[(String, Vec<u8>)],
+) -> Result<PublishResult, AppError> {
+    let clone = upstream::clone_shallow(repo_url)?;
+    let result = (|| -> Result<PublishResult, AppError> {
+        let dir = clone.join("skills").join(skill);
+        if let Ok(meta) = fs::symlink_metadata(&dir) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                fs::remove_dir_all(&dir)?;
+            } else {
+                fs::remove_file(&dir)?;
+            }
+        }
+        for (relative, bytes) in payload {
+            let path = dir.join(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&path, bytes)?;
+        }
+        let (name, email) = git_identity(root);
+        build_market_index(&clone, &name)?;
+        git_run(&clone, &["add", "-A"])?;
+        let status = git_output(&clone, &["diff", "--cached", "--quiet"])?;
+        if status.status.code() == Some(0) {
+            return Err(AppError::Msg("技能内容与市场仓库相同，无需发布".into()));
+        }
+        git_run(
+            &clone,
+            &[
+                "-c",
+                &format!("user.name={name}"),
+                "-c",
+                &format!("user.email={email}"),
+                "commit",
+                "-qm",
+                &format!("sync: 发布技能 {skill}"),
+            ],
+        )?;
+        let branch = git_run(&clone, &["symbolic-ref", "--short", "HEAD"])
+            .map(|value| value.trim().to_string())
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "main".into());
+        let push = git_output(
+            &clone,
+            &["push", "--quiet", "origin", &format!("HEAD:refs/heads/{branch}")],
+        )?;
+        if !push.status.success() {
+            return Err(gitee_push_error(&push));
+        }
+        let sha = git_run(&clone, &["rev-parse", "HEAD"])?.trim().to_string();
+        Ok(PublishResult {
+            url: format!("{GITEE_HOST}/{owner}/{repo}/commit/{sha}"),
+            direct: true,
+        })
+    })();
+    let _ = fs::remove_dir_all(&clone);
+    result
+}
+
 /// 将中央库技能发布到市场：有推送权限时直接提交默认分支，否则创建 PR
 pub fn publish(root: &Path, skill: &str, repo_input: &str) -> Result<PublishResult, AppError> {
     let (repo_url, owner, repo) = normalize_repo(repo_input)?;
-    if repo_url.starts_with(GITEE_HOST) {
-        return Err(AppError::Msg(format!(
-            "Gitee 市场暂不支持应用内发布，请手动把技能目录复制到市场仓库的 skills/{skill}/ 并更新 index.json"
-        )));
-    }
     let dir = scan::skill_dir(root, skill)?;
     if fs::symlink_metadata(root.join(skill)).is_ok_and(|md| md.file_type().is_symlink()) {
         return Err(AppError::Msg("外部目录链接不能发布，请先把技能放入中央库".into()));
@@ -449,6 +690,9 @@ pub fn publish(root: &Path, skill: &str, repo_input: &str) -> Result<PublishResu
     }
     if payload.is_empty() {
         return Err(AppError::Msg("技能目录里没有可发布的文件".into()));
+    }
+    if repo_url.starts_with(GITEE_HOST) {
+        return publish_gitee(root, skill, &repo_url, &owner, &repo, &payload);
     }
 
     let api = GitHub::new(&sync::github_token()?);
@@ -633,21 +877,71 @@ mod tests {
     }
 
     #[test]
-    fn publish_rejects_gitee_market() {
+    fn publishes_and_builds_index_for_empty_gitee_market() {
         let tmp = tempfile::tempdir().unwrap();
-        let error = publish(tmp.path(), "alpha", "https://gitee.com/tkxxkj/ka-skill-market.git")
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("Gitee 市场暂不支持应用内发布"));
+        let remote = tmp.path().join("market.git");
+        let init = Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .arg(&remote)
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        let url = format!("file:///{}", remote.to_string_lossy().replace('\\', "/"));
+
+        let root = tmp.path().join("central");
+        fs::create_dir_all(&root).unwrap();
+        let payload = vec![
+            (
+                "SKILL.md".to_string(),
+                b"---\ndescription: A skill\ncategory: test\nauthor: tester\n---\n# Alpha\n".to_vec(),
+            ),
+            ("ref/a.md".to_string(), b"a".to_vec()),
+        ];
+        let result = publish_gitee(&root, "alpha", &url, "me", "market", &payload).unwrap();
+        assert!(result.direct);
+        assert!(result.url.contains("/commit/"));
+
+        let check = tmp.path().join("check");
+        let out = Command::new("git")
+            .args(["clone", "--quiet"])
+            .arg(&remote)
+            .arg(&check)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            fs::read_to_string(check.join("skills/alpha/ref/a.md")).unwrap(),
+            "a"
+        );
+        let index = fs::read_to_string(check.join("index.json")).unwrap();
+        let skills = parse_index(&index).unwrap();
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "alpha");
+        assert_eq!(skills[0].description, "A skill");
+        assert_eq!(skills[0].category, "test");
+        assert_eq!(skills[0].files, vec!["SKILL.md", "ref/a.md"]);
+        assert!(skills[0].skill_md.contains("# Alpha"));
+        assert!(publish_gitee(&root, "alpha", &url, "me", "market", &payload).is_err());
     }
 
     #[test]
-    fn accepts_only_safe_gitee_branches() {
-        assert!(valid_gitee_branch("main"));
-        assert!(valid_gitee_branch("release/v1.0"));
-        assert!(!valid_gitee_branch("../secret"));
-        assert!(!valid_gitee_branch("main?x=1"));
-        assert!(!valid_gitee_branch(""));
+    fn builds_market_index_with_existing_skills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        fs::create_dir_all(repo.join("skills/beta")).unwrap();
+        fs::write(
+            repo.join("skills/beta/SKILL.md"),
+            "---\r\nauthor: \"bob\"\r\n---\r\n# Beta\r\n第一行说明\r\n",
+        )
+        .unwrap();
+        fs::write(repo.join("skills/beta/.DS_Store"), "skip").unwrap();
+        build_market_index(repo, "fallback").unwrap();
+        let skills = parse_index(&fs::read_to_string(repo.join("index.json")).unwrap()).unwrap();
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "beta");
+        assert_eq!(skills[0].author, "bob");
+        assert_eq!(skills[0].description, "第一行说明");
+        assert_eq!(skills[0].files, vec!["SKILL.md"]);
     }
 
     #[test]
