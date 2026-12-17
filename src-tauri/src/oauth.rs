@@ -160,6 +160,15 @@ pub fn save_gitee_secret(secret: &str) -> Result<(), AppError> {
     save_secret(GITEE_SECRET_KEY, trimmed)
 }
 
+pub fn stored_login(provider: &str) -> Option<String> {
+    let login = match provider {
+        "github" => read_github_token().map(|token| token.login),
+        "gitee" => read_gitee_token().map(|token| token.login),
+        _ => None,
+    }?;
+    (!login.trim().is_empty()).then_some(login)
+}
+
 pub fn status(config: &OAuthConfig) -> OAuthStatus {
     let now = now_unix();
     let github_token = read_github_token();

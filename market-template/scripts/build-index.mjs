@@ -7,11 +7,37 @@ const skillsDir = join(root, "skills");
 const MAX_FILES = 200;
 const MAX_BYTES = 5 * 1024 * 1024;
 const MAX_SKILL_MD = 50000;
-const SKIP = new Set([".git", ".skill-source.json", ".DS_Store", "Thumbs.db"]);
+const SKIP = new Set([".git", ".skill-source.json", ".market.json", ".DS_Store", "Thumbs.db"]);
 
 function frontmatterField(head, key) {
-  const line = head.split(/\r?\n/).find((item) => item.trim().startsWith(`${key}:`));
-  return line ? line.trim().slice(key.length + 1).trim().replace(/^["']|["']$/g, "") : "";
+  const lines = head.split(/\r?\n/);
+  const prefix = `${key}:`;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trimStart();
+    if (!trimmed.startsWith(prefix)) continue;
+    const raw = trimmed.slice(prefix.length).trim();
+    if (/^[|>][+-]?$/.test(raw)) {
+      const folded = raw.startsWith(">");
+      const block = [];
+      let indent = null;
+      for (let j = i + 1; j < lines.length; j++) {
+        const next = lines[j];
+        if (!next.trim()) {
+          if (indent !== null) block.push("");
+          continue;
+        }
+        const current = next.length - next.trimStart().length;
+        if (current === 0) break;
+        if (indent === null) indent = current;
+        if (current < indent) break;
+        block.push(next.slice(indent));
+      }
+      while (block.length && !block[block.length - 1].trim()) block.pop();
+      return folded ? block.map((line) => line.trim()).join(" ") : block.join("\n").trim();
+    }
+    return raw.replace(/^["']|["']$/g, "");
+  }
+  return "";
 }
 
 function describe(text, name) {
@@ -19,19 +45,41 @@ function describe(text, name) {
   const match = trimmed.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   const head = match ? match[1] : "";
   const body = match ? trimmed.slice(match[0].length) : trimmed;
-  const description =
+  const description = (
     frontmatterField(head, "description") ||
     body
       .split(/\r?\n/)
       .map((line) => line.trim())
-      .find((line) => line && !line.startsWith("#") && !line.startsWith("```")) ||
-    "";
+      .find(
+        (line) =>
+          line &&
+          !line.startsWith("#") &&
+          !line.startsWith("```") &&
+          !line.startsWith("~~~") &&
+          !line.startsWith("---"),
+      ) ||
+    ""
+  )
+    .replace(/\s+/g, " ")
+    .trim();
   return {
     name,
     description: description.slice(0, 400),
-    category: frontmatterField(head, "category").slice(0, 60),
-    author: frontmatterField(head, "author").slice(0, 80),
+    category: frontmatterField(head, "category").replace(/\s+/g, " ").trim().slice(0, 60),
+    author: frontmatterField(head, "author").replace(/\s+/g, " ").trim().slice(0, 80),
   };
+}
+
+function readPublisher(dir) {
+  try {
+    const parsed = JSON.parse(readFileSync(join(dir, ".market.json"), "utf8"));
+    return {
+      provider: String(parsed.provider ?? "").trim().toLowerCase().slice(0, 20),
+      login: String(parsed.login ?? "").trim().slice(0, 80),
+    };
+  } catch {
+    return { provider: "", login: "" };
+  }
 }
 
 function walk(dir, base = dir, out = []) {
@@ -71,7 +119,15 @@ if (existsSync(skillsDir)) {
         // 非 Git 环境或尚无提交时留空，App 显示为匿名
       }
     }
-    skills.push({ ...meta, author: author.slice(0, 80), skillMd: text.slice(0, MAX_SKILL_MD), files: files.map((f) => f.rel) });
+    const publisher = readPublisher(dir);
+    skills.push({
+      ...meta,
+      author: author.slice(0, 80),
+      publisher: publisher.login,
+      provider: publisher.provider,
+      skillMd: text.slice(0, MAX_SKILL_MD),
+      files: files.map((f) => f.rel),
+    });
   }
 }
 

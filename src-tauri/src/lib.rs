@@ -312,6 +312,11 @@ fn market_catalog(state: State<AppState>) -> Result<market::MarketCatalog, AppEr
     market::catalog(&state.market_repo())
 }
 
+#[tauri::command(async)]
+fn market_account(state: State<AppState>) -> market::MarketAccount {
+    market::account(&state.market_repo())
+}
+
 #[tauri::command]
 fn get_market_repo(state: State<AppState>) -> String {
     state.market_repo()
@@ -340,6 +345,14 @@ fn market_install(skill: String, state: State<AppState>) -> Result<ScanResult, A
 #[tauri::command(async)]
 fn market_publish(skill: String, state: State<AppState>) -> Result<market::PublishResult, AppError> {
     market::publish(&state.root(), &skill, &state.market_repo())
+}
+
+#[tauri::command(async)]
+fn market_withdraw(
+    skill: String,
+    state: State<AppState>,
+) -> Result<market::PublishResult, AppError> {
+    market::withdraw(&state.root(), &skill, &state.market_repo())
 }
 
 #[tauri::command]
@@ -631,10 +644,12 @@ pub fn run() {
             reveal_skill,
             reveal_agent,
             market_catalog,
+            market_account,
             get_market_repo,
             set_market_repo,
             market_install,
             market_publish,
+            market_withdraw,
             oauth_status,
             set_oauth_app,
             oauth_github_start,

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{scan, AppError};
 
 pub const SOURCE_FILE: &str = ".skill-source.json";
+pub const MARKET_META_FILE: &str = ".market.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -189,7 +190,7 @@ pub(crate) fn collect_files(base: &Path, dir: &Path, out: &mut Vec<(String, Path
             if name != ".git" {
                 collect_files(base, &entry.path(), out);
             }
-        } else if name != SOURCE_FILE {
+        } else if name != SOURCE_FILE && name != MARKET_META_FILE {
             let relative = entry
                 .path()
                 .strip_prefix(base)

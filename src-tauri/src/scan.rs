@@ -337,7 +337,9 @@ fn dir_stats(dir: &Path) -> (u64, u64, i64) {
             if ft.is_symlink() {
                 continue;
             }
-            if entry.file_name() == upstream::SOURCE_FILE {
+            if entry.file_name() == upstream::SOURCE_FILE
+                || entry.file_name() == upstream::MARKET_META_FILE
+            {
                 continue;
             }
             if ft.is_dir() {
@@ -476,7 +478,10 @@ pub fn list_skill_dir(
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if ft.is_symlink() || entry.file_name() == upstream::SOURCE_FILE {
+        if ft.is_symlink()
+            || entry.file_name() == upstream::SOURCE_FILE
+            || entry.file_name() == upstream::MARKET_META_FILE
+        {
             continue;
         }
         if !ft.is_dir() && !ft.is_file() {
@@ -907,8 +912,11 @@ pub(crate) fn copy_dir(from: &Path, to: &Path) -> Result<(), AppError> {
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let kind = entry.file_type()?;
-        if kind.is_symlink() || entry.file_name() == ".git" {
-            continue; // 链接可能指向库外，.git 不属于技能内容
+        if kind.is_symlink()
+            || entry.file_name() == ".git"
+            || entry.file_name() == upstream::MARKET_META_FILE
+        {
+            continue; // 链接可能指向库外，.git 与市场发布元数据不属于技能内容
         }
         let dest = to.join(entry.file_name());
         if kind.is_dir() {

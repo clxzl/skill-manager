@@ -329,6 +329,27 @@ fn credential_saved(url: &str) -> bool {
     })
 }
 
+pub(crate) struct StoredCredential {
+    pub username: String,
+    pub password: String,
+}
+
+/// 从系统凭据管理器读取指定站点的 Git 凭据（不落盘、不进日志）
+pub(crate) fn credential_fill(url: &str) -> Result<StoredCredential, AppError> {
+    let out = credential("fill", url, "", None)?;
+    let field = |key: &str| {
+        let prefix = format!("{key}=");
+        out.lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .map(|value| value.trim().to_string())
+            .unwrap_or_default()
+    };
+    Ok(StoredCredential {
+        username: field("username"),
+        password: field("password"),
+    })
+}
+
 /// 从系统凭据管理器读取 github.com 的访问令牌，用于市场发布 API
 pub(crate) fn github_token() -> Result<String, AppError> {
     let out = credential("fill", "https://github.com", "", None).map_err(|_| {

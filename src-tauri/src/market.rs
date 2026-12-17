@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -30,9 +30,29 @@ pub struct MarketSkill {
     #[serde(default)]
     pub author: String,
     #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
     pub skill_md: String,
     #[serde(default)]
     pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Publisher {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub login: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketAccount {
+    pub provider: String,
+    pub login: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -137,6 +157,9 @@ fn parse_index(raw: &str) -> Result<Vec<MarketSkill>, AppError> {
             skill.description = truncate_chars(&description, 400);
             skill.category = truncate_chars(&category, 60);
             skill.author = truncate_chars(&normalize_whitespace(&skill.author), 80);
+            skill.publisher = truncate_chars(skill.publisher.trim(), 80);
+            let provider = skill.provider.trim().to_lowercase();
+            skill.provider = truncate_chars(&provider, 20);
             skill.skill_md = truncate_chars(&skill.skill_md, MAX_SKILL_MD_CHARS);
             skill.files.truncate(MAX_FILES);
             seen.insert(skill.name.clone()).then_some(skill)
@@ -615,7 +638,74 @@ fn describe_skill(text: &str) -> (String, String, String) {
     (description, category, author)
 }
 
-const INDEX_SKIP: [&str; 4] = [".git", ".skill-source.json", ".DS_Store", "Thumbs.db"];
+const INDEX_SKIP: [&str; 5] = [
+    ".git",
+    ".skill-source.json",
+    upstream::MARKET_META_FILE,
+    ".DS_Store",
+    "Thumbs.db",
+];
+
+fn sanitize_publisher(publisher: &Publisher) -> Publisher {
+    let provider = publisher.provider.trim().to_lowercase();
+    Publisher {
+        provider: truncate_chars(&provider, 20),
+        login: truncate_chars(publisher.login.trim(), 80),
+    }
+}
+
+fn publisher_bytes(publisher: &Publisher) -> Result<Vec<u8>, AppError> {
+    let mut raw = serde_json::to_string_pretty(publisher)?;
+    raw.push('\n');
+    Ok(raw.into_bytes())
+}
+
+fn read_publisher(dir: &Path) -> Option<Publisher> {
+    let raw = fs::read_to_string(dir.join(upstream::MARKET_META_FILE)).ok()?;
+    let publisher: Publisher = serde_json::from_str(&raw).ok()?;
+    let publisher = sanitize_publisher(&publisher);
+    (!publisher.login.is_empty()).then_some(publisher)
+}
+
+fn write_publisher(dir: &Path, publisher: &Publisher) -> Result<(), AppError> {
+    fs::write(
+        dir.join(upstream::MARKET_META_FILE),
+        publisher_bytes(publisher)?,
+    )?;
+    Ok(())
+}
+
+fn publisher_from_index(repo_dir: &Path, skill: &str) -> Option<Publisher> {
+    let raw = fs::read_to_string(repo_dir.join("index.json")).ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    let item = value["skills"]
+        .as_array()?
+        .iter()
+        .find(|item| item["name"].as_str() == Some(skill))?;
+    let publisher = sanitize_publisher(&Publisher {
+        provider: item["provider"].as_str().unwrap_or("").to_string(),
+        login: item["publisher"].as_str().unwrap_or("").to_string(),
+    });
+    (!publisher.login.is_empty()).then_some(publisher)
+}
+
+fn ensure_publisher(
+    existing: Option<Publisher>,
+    current: &Publisher,
+    action: &str,
+) -> Result<(), AppError> {
+    if let Some(owner) = existing {
+        let same_provider = owner.provider.eq_ignore_ascii_case(&current.provider);
+        let same_login = owner.login.eq_ignore_ascii_case(&current.login);
+        if !same_provider || !same_login {
+            return Err(AppError::Msg(format!(
+                "该技能由 {} 账号 @{} 发布，当前账号 @{} 无权{}",
+                owner.provider, owner.login, current.login, action
+            )));
+        }
+    }
+    Ok(())
+}
 
 fn collect_market_files(
     base: &Path,
@@ -697,11 +787,20 @@ fn build_market_index(repo_dir: &Path, fallback_author: &str) -> Result<(), AppE
                 author = git_log_author(repo_dir, &name)
                     .unwrap_or_else(|| fallback_author.to_string());
             }
+            let publisher = read_publisher(&dir);
             skills.push(MarketSkill {
                 name,
                 description: take_chars(&description, 400),
                 category: take_chars(&category, 60),
                 author: take_chars(&author, 80),
+                publisher: publisher
+                    .as_ref()
+                    .map(|item| take_chars(&item.login, 80))
+                    .unwrap_or_default(),
+                provider: publisher
+                    .as_ref()
+                    .map(|item| take_chars(&item.provider, 20))
+                    .unwrap_or_default(),
                 skill_md: take_chars(&text, MAX_SKILL_MD_CHARS),
                 files: files.into_iter().map(|(relative, _)| relative).collect(),
             });
@@ -735,6 +834,189 @@ fn gitee_push_error(output: &Output) -> AppError {
     }
 }
 
+fn gitee_identity() -> Result<Publisher, AppError> {
+    let credential = sync::credential_fill("https://gitee.com").ok();
+    if let Some(cred) = credential.as_ref() {
+        let token = cred.password.trim();
+        if !token.is_empty() {
+            let response = http_agent()
+                .get("https://gitee.com/api/v5/user")
+                .set("Authorization", &format!("token {token}"))
+                .set("Accept", "application/json")
+                .set("User-Agent", "Skill-Manager")
+                .call();
+            if let Ok(resp) = response
+                && let Ok(value) = serde_json::from_str::<Value>(
+                    &resp.into_string().unwrap_or_default(),
+                )
+                && let Some(login) = value["login"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+            {
+                return Ok(Publisher {
+                    provider: "gitee".into(),
+                    login: login.to_string(),
+                });
+            }
+        }
+    }
+    if let Some(login) = crate::oauth::stored_login("gitee") {
+        return Ok(Publisher {
+            provider: "gitee".into(),
+            login,
+        });
+    }
+    if let Some(cred) = credential {
+        let username = cred.username.trim();
+        if !username.is_empty() && username != "oauth2" {
+            return Ok(Publisher {
+                provider: "gitee".into(),
+                login: username.to_string(),
+            });
+        }
+    }
+    Err(AppError::Msg(
+        "无法识别当前 Gitee 账号，请先在「设置 › OAuth 登录」登录 Gitee，或连接 Gitee 同步仓库".into(),
+    ))
+}
+
+fn github_login(api: &GitHub) -> Result<String, AppError> {
+    let user = api.call("GET", "/user", None)?;
+    let login = user["login"].as_str().unwrap_or_default().trim().to_string();
+    if login.is_empty() {
+        return Err(AppError::Msg(
+            "无法读取 GitHub 账号信息，请检查访问令牌".into(),
+        ));
+    }
+    Ok(login)
+}
+
+fn github_identity() -> Result<Publisher, AppError> {
+    let api = GitHub::new(&sync::github_token()?);
+    Ok(Publisher {
+        provider: "github".into(),
+        login: github_login(&api)?,
+    })
+}
+
+/// 当前市场仓库对应的登录账号（用于前端判断撤回发布等权限）
+pub fn account(repo_input: &str) -> MarketAccount {
+    let provider = match normalize_repo(repo_input) {
+        Ok((repo, _, _)) if repo.starts_with(GITEE_HOST) => "gitee",
+        _ => "github",
+    };
+    let identity = if provider == "gitee" {
+        gitee_identity()
+    } else {
+        github_identity()
+    };
+    MarketAccount {
+        provider: provider.to_string(),
+        login: identity.ok().map(|item| item.login),
+    }
+}
+
+fn decode_github_blob(value: &Value) -> Option<String> {
+    let content = value["content"].as_str()?;
+    let compact: String = content.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(compact)
+        .ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+fn commit_and_push_gitee(
+    repo_dir: &Path,
+    root: &Path,
+    message: &str,
+    no_change: &str,
+) -> Result<String, AppError> {
+    let (name, email) = git_identity(root);
+    git_run(repo_dir, &["add", "-A"])?;
+    let status = git_output(repo_dir, &["diff", "--cached", "--quiet"])?;
+    if status.status.code() == Some(0) {
+        return Err(AppError::Msg(no_change.into()));
+    }
+    git_run(
+        repo_dir,
+        &[
+            "-c",
+            &format!("user.name={name}"),
+            "-c",
+            &format!("user.email={email}"),
+            "commit",
+            "-qm",
+            message,
+        ],
+    )?;
+    let branch = git_run(repo_dir, &["symbolic-ref", "--short", "HEAD"])
+        .map(|value| value.trim().to_string())
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "main".into());
+    let push = git_output(
+        repo_dir,
+        &["push", "--quiet", "origin", &format!("HEAD:refs/heads/{branch}")],
+    )?;
+    if !push.status.success() {
+        return Err(gitee_push_error(&push));
+    }
+    Ok(git_run(repo_dir, &["rev-parse", "HEAD"])?.trim().to_string())
+}
+
+/// 发布前检查：本地副本基于的远端版本是否已被别人更新
+fn ensure_publish_fresh(
+    dir: &Path,
+    repo_url: &str,
+    skill: &str,
+    remote_files: &BTreeMap<String, String>,
+) -> Result<(), AppError> {
+    if remote_files.is_empty() {
+        return Ok(());
+    }
+    let Some(source) = upstream::read_source(dir) else {
+        return Ok(());
+    };
+    let subdir = format!("skills/{skill}");
+    if source.repo != repo_url || source.subdir != subdir || source.files.is_empty() {
+        return Ok(());
+    }
+    if source.files == *remote_files {
+        return Ok(());
+    }
+    let local_files = upstream::hash_files(dir).unwrap_or_default();
+    if local_files == *remote_files {
+        return Ok(());
+    }
+    Err(AppError::Msg(format!(
+        "市场仓库中的技能 {skill} 已有新版本，请先在「技能库」中合并或更新远端改动后再发布"
+    )))
+}
+
+/// 发布成功后把本地技能记录的来源版本更新为刚发布的提交，避免自己立即被提示有更新
+fn record_publish_source(dir: &Path, repo_url: &str, skill: &str, commit: &str) {
+    if !dir.is_dir() {
+        return;
+    }
+    let subdir = format!("skills/{skill}");
+    if let Some(existing) = upstream::read_source(dir)
+        && (existing.repo != repo_url || existing.subdir != subdir)
+    {
+        return;
+    }
+    let Ok(files) = upstream::hash_files(dir) else {
+        return;
+    };
+    let source = upstream::SkillSource {
+        repo: repo_url.to_string(),
+        subdir,
+        commit: commit.to_string(),
+        files,
+    };
+    let _ = upstream::write_source(dir, &source);
+}
+
 /// Gitee 市场通过 Git 直接提交默认分支，并重建 index.json（Gitee 上不运行 GitHub Action）
 fn publish_gitee(
     root: &Path,
@@ -743,12 +1025,28 @@ fn publish_gitee(
     owner: &str,
     repo: &str,
     payload: &[(String, Vec<u8>)],
+    publisher: &Publisher,
 ) -> Result<PublishResult, AppError> {
     let clone = upstream::clone_shallow(repo_url)?;
     let result = (|| -> Result<PublishResult, AppError> {
         let dir = clone.join("skills").join(skill);
+        let local_dir = root.join(skill);
+        let mut exists = false;
+        let mut existing_publisher = None;
         if let Ok(meta) = fs::symlink_metadata(&dir) {
-            if meta.is_dir() && !meta.file_type().is_symlink() {
+            exists = true;
+            let real_dir = meta.is_dir() && !meta.file_type().is_symlink();
+            existing_publisher = if real_dir {
+                read_publisher(&dir)
+            } else {
+                None
+            }
+            .or_else(|| publisher_from_index(&clone, skill));
+            if real_dir {
+                let remote_files = upstream::hash_files(&dir)?;
+                ensure_publish_fresh(&local_dir, repo_url, skill, &remote_files)?;
+            }
+            if real_dir {
                 fs::remove_dir_all(&dir)?;
             } else {
                 fs::remove_file(&dir)?;
@@ -761,38 +1059,66 @@ fn publish_gitee(
             }
             fs::write(&path, bytes)?;
         }
-        let (name, email) = git_identity(root);
+        // 同仓库协作者都可以更新技能，保留首次发布者用于展示与撤回权限
+        let effective_publisher = existing_publisher.unwrap_or_else(|| publisher.clone());
+        write_publisher(&dir, &effective_publisher)?;
+        let (name, _) = git_identity(root);
         build_market_index(&clone, &name)?;
-        git_run(&clone, &["add", "-A"])?;
-        let status = git_output(&clone, &["diff", "--cached", "--quiet"])?;
-        if status.status.code() == Some(0) {
-            return Err(AppError::Msg("技能内容与市场仓库相同，无需发布".into()));
-        }
-        git_run(
+        let message = if exists {
+            format!("sync: 更新技能 {skill}")
+        } else {
+            format!("sync: 发布技能 {skill}")
+        };
+        let sha = commit_and_push_gitee(
             &clone,
-            &[
-                "-c",
-                &format!("user.name={name}"),
-                "-c",
-                &format!("user.email={email}"),
-                "commit",
-                "-qm",
-                &format!("sync: 发布技能 {skill}"),
-            ],
+            root,
+            &message,
+            "技能内容与市场仓库相同，无需发布",
         )?;
-        let branch = git_run(&clone, &["symbolic-ref", "--short", "HEAD"])
-            .map(|value| value.trim().to_string())
-            .ok()
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "main".into());
-        let push = git_output(
-            &clone,
-            &["push", "--quiet", "origin", &format!("HEAD:refs/heads/{branch}")],
-        )?;
-        if !push.status.success() {
-            return Err(gitee_push_error(&push));
+        record_publish_source(&local_dir, repo_url, skill, &sha);
+        Ok(PublishResult {
+            url: format!("{GITEE_HOST}/{owner}/{repo}/commit/{sha}"),
+            direct: true,
+        })
+    })();
+    let _ = fs::remove_dir_all(&clone);
+    result
+}
+
+fn withdraw_gitee(
+    root: &Path,
+    skill: &str,
+    repo_url: &str,
+    owner: &str,
+    repo: &str,
+    publisher: &Publisher,
+) -> Result<PublishResult, AppError> {
+    let clone = upstream::clone_shallow(repo_url)?;
+    let result = (|| -> Result<PublishResult, AppError> {
+        let dir = clone.join("skills").join(skill);
+        let meta = fs::symlink_metadata(&dir)
+            .map_err(|_| AppError::Msg(format!("技能市场中不存在技能：{skill}")))?;
+        let is_real_dir = meta.is_dir() && !meta.file_type().is_symlink();
+        let existing = if is_real_dir {
+            read_publisher(&dir)
+        } else {
+            None
         }
-        let sha = git_run(&clone, &["rev-parse", "HEAD"])?.trim().to_string();
+        .or_else(|| publisher_from_index(&clone, skill));
+        ensure_publisher(existing, publisher, "撤回发布")?;
+        if is_real_dir {
+            fs::remove_dir_all(&dir)?;
+        } else {
+            fs::remove_file(&dir)?;
+        }
+        let (name, _) = git_identity(root);
+        build_market_index(&clone, &name)?;
+        let sha = commit_and_push_gitee(
+            &clone,
+            root,
+            &format!("sync: 撤回技能 {skill}"),
+            "市场中没有可撤回的技能",
+        )?;
         Ok(PublishResult {
             url: format!("{GITEE_HOST}/{owner}/{repo}/commit/{sha}"),
             direct: true,
@@ -839,18 +1165,19 @@ pub fn publish(root: &Path, skill: &str, repo_input: &str) -> Result<PublishResu
         return Err(AppError::Msg("技能目录里没有可发布的文件".into()));
     }
     if repo_url.starts_with(GITEE_HOST) {
-        return publish_gitee(root, skill, &repo_url, &owner, &repo, &payload);
+        let publisher = gitee_identity()?;
+        return publish_gitee(root, skill, &repo_url, &owner, &repo, &payload, &publisher);
     }
 
     let api = GitHub::new(&sync::github_token()?);
     let info = api.call("GET", &format!("/repos/{owner}/{repo}"), None)?;
     let default_branch = info["default_branch"].as_str().unwrap_or("main").to_string();
     let can_push = info["permissions"]["push"].as_bool().unwrap_or(false);
-    let user = api.call("GET", "/user", None)?;
-    let login = user["login"].as_str().unwrap_or_default().to_string();
-    if login.is_empty() {
-        return Err(AppError::Msg("无法读取 GitHub 账号信息，请检查访问令牌".into()));
-    }
+    let login = github_login(&api)?;
+    let publisher = Publisher {
+        provider: "github".into(),
+        login: login.clone(),
+    };
     let target = if can_push {
         format!("{owner}/{repo}")
     } else {
@@ -883,15 +1210,47 @@ pub fn publish(root: &Path, skill: &str, repo_input: &str) -> Result<PublishResu
         None,
     )?;
     let truncated = tree["truncated"].as_bool().unwrap_or(false);
+    let meta_path = format!("{prefix}{}", upstream::MARKET_META_FILE);
     let mut remote_paths = BTreeSet::new();
+    let mut remote_files = BTreeMap::new();
+    let mut remote_meta_sha: Option<String> = None;
     for item in tree["tree"].as_array().into_iter().flatten() {
         if item["type"] == "blob"
             && let Some(path) = item["path"].as_str()
-            && path.starts_with(&prefix)
+            && let Some(relative) = path.strip_prefix(&prefix)
         {
+            if path == meta_path {
+                remote_meta_sha = item["sha"].as_str().map(str::to_string);
+            }
+            let file_name = relative.rsplit('/').next().unwrap_or(relative);
+            if file_name != upstream::SOURCE_FILE
+                && file_name != upstream::MARKET_META_FILE
+                && let Some(sha) = item["sha"].as_str()
+            {
+                remote_files.insert(relative.to_string(), sha.to_string());
+            }
             remote_paths.insert(path.to_string());
         }
     }
+    ensure_publish_fresh(&dir, &repo_url, skill, &remote_files)?;
+    let mut existing_publisher = None;
+    if let Some(sha) = remote_meta_sha {
+        let blob = api.call(
+            "GET",
+            &format!("/repos/{owner}/{repo}/git/blobs/{sha}"),
+            None,
+        )?;
+        if let Some(content) = decode_github_blob(&blob)
+            && let Ok(metadata) = serde_json::from_str::<Publisher>(&content)
+        {
+            let metadata = sanitize_publisher(&metadata);
+            if !metadata.login.is_empty() {
+                existing_publisher = Some(metadata);
+            }
+        }
+    }
+    // 同仓库协作者都可以更新技能，保留首次发布者用于展示与撤回权限
+    let effective_publisher = existing_publisher.unwrap_or_else(|| publisher.clone());
     let has_remote = !remote_paths.is_empty();
 
     let mut entries = Vec::new();
@@ -909,6 +1268,63 @@ pub fn publish(root: &Path, skill: &str, repo_input: &str) -> Result<PublishResu
         entries.push(json!({"path": path, "mode": "100644", "type": "blob", "sha": sha}));
         local_paths.insert(path);
     }
+    let meta_blob = api.post(
+        &format!("/repos/{target}/git/blobs"),
+        json!({
+            "content": base64::engine::general_purpose::STANDARD.encode(publisher_bytes(&effective_publisher)?),
+            "encoding": "base64",
+        }),
+    )?;
+    let meta_sha = sha_of(&meta_blob, "sha")?;
+    entries.push(json!({"path": meta_path.clone(), "mode": "100644", "type": "blob", "sha": meta_sha}));
+    local_paths.insert(meta_path);
+
+    // 同步更新 index.json，市场无需等待 GitHub Action 即可展示新版本
+    let existing_index = api.call(
+        "GET",
+        &format!("/repos/{owner}/{repo}/contents/index.json?ref={default_branch}"),
+        None,
+    );
+    let mut index_skills = match existing_index {
+        Ok(value) => match decode_github_blob(&value) {
+            Some(raw) => parse_index(&raw)
+                .map_err(|error| AppError::Msg(format!("市场索引 index.json 格式无效：{error}")))?,
+            None => return Err(AppError::Msg("市场索引 index.json 内容无法读取".into())),
+        },
+        Err(error) if error.to_string().contains("（404）") => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    let skill_md = payload
+        .iter()
+        .find(|(relative, _)| relative == "SKILL.md")
+        .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned())
+        .unwrap_or_default();
+    let (description, category, author) = describe_skill(&skill_md);
+    let author = if author.is_empty() { login.clone() } else { author };
+    index_skills.retain(|item| item.name != skill);
+    index_skills.push(MarketSkill {
+        name: skill.to_string(),
+        description: take_chars(&description, 400),
+        category: take_chars(&category, 60),
+        author: take_chars(&author, 80),
+        publisher: take_chars(&effective_publisher.login, 80),
+        provider: take_chars(&effective_publisher.provider, 20),
+        skill_md: take_chars(&skill_md, MAX_SKILL_MD_CHARS),
+        files: payload.iter().map(|(relative, _)| relative.clone()).collect(),
+    });
+    index_skills.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut index_raw = serde_json::to_string_pretty(&json!({ "skills": index_skills }))?;
+    index_raw.push('\n');
+    let index_blob = api.post(
+        &format!("/repos/{target}/git/blobs"),
+        json!({
+            "content": base64::engine::general_purpose::STANDARD.encode(index_raw),
+            "encoding": "base64",
+        }),
+    )?;
+    let index_sha = sha_of(&index_blob, "sha")?;
+    entries.push(json!({"path": "index.json", "mode": "100644", "type": "blob", "sha": index_sha}));
+
     if !truncated {
         for path in remote_paths.difference(&local_paths) {
             entries.push(json!({"path": path, "mode": "100644", "type": "blob", "sha": null}));
@@ -923,7 +1339,7 @@ pub fn publish(root: &Path, skill: &str, repo_input: &str) -> Result<PublishResu
     let commit = api.post(
         &format!("/repos/{target}/git/commits"),
         json!({
-            "message": format!("sync: 发布技能 {skill}"),
+            "message": format!("sync: {}技能 {skill}", if has_remote { "更新" } else { "发布" }),
             "tree": tree_sha,
             "parents": [base_commit],
             "author": identity,
@@ -937,6 +1353,7 @@ pub fn publish(root: &Path, skill: &str, repo_input: &str) -> Result<PublishResu
             &format!("/repos/{owner}/{repo}/git/refs/heads/{default_branch}"),
             Some(json!({"sha": commit_sha, "force": false})),
         )?;
+        record_publish_source(&dir, &repo_url, skill, &commit_sha);
         return Ok(PublishResult {
             url: format!("https://github.com/{owner}/{repo}/commit/{commit_sha}"),
             direct: true,
@@ -968,6 +1385,153 @@ pub fn publish(root: &Path, skill: &str, repo_input: &str) -> Result<PublishResu
         .map(str::to_string)
         .ok_or_else(|| AppError::Msg("GitHub 没有返回 PR 链接".into()))?;
     Ok(PublishResult { url, direct: false })
+}
+
+fn withdraw_github(skill: &str, owner: &str, repo: &str) -> Result<PublishResult, AppError> {
+    let api = GitHub::new(&sync::github_token()?);
+    let info = api.call("GET", &format!("/repos/{owner}/{repo}"), None)?;
+    let default_branch = info["default_branch"].as_str().unwrap_or("main").to_string();
+    let can_push = info["permissions"]["push"].as_bool().unwrap_or(false);
+    let login = github_login(&api)?;
+    let publisher = Publisher {
+        provider: "github".into(),
+        login: login.clone(),
+    };
+    let target = if can_push {
+        format!("{owner}/{repo}")
+    } else {
+        ensure_fork(&api, owner, repo, &login)?
+    };
+
+    let base_ref = api.call(
+        "GET",
+        &format!("/repos/{owner}/{repo}/git/ref/heads/{default_branch}"),
+        None,
+    )?;
+    let base_commit = base_ref["object"]["sha"]
+        .as_str()
+        .ok_or_else(|| AppError::Msg("无法读取市场仓库默认分支".into()))?
+        .to_string();
+    let base = api.call(
+        "GET",
+        &format!("/repos/{owner}/{repo}/git/commits/{base_commit}"),
+        None,
+    )?;
+    let base_tree = base["tree"]["sha"]
+        .as_str()
+        .ok_or_else(|| AppError::Msg("无法读取市场仓库目录树".into()))?
+        .to_string();
+    let tree = api.call(
+        "GET",
+        &format!("/repos/{owner}/{repo}/git/trees/{base_tree}?recursive=1"),
+        None,
+    )?;
+    if tree["truncated"].as_bool().unwrap_or(false) {
+        return Err(AppError::Msg(
+            "市场仓库目录树过大，无法在应用内撤回，请在仓库中手动删除".into(),
+        ));
+    }
+    let prefix = format!("skills/{skill}/");
+    let meta_path = format!("{prefix}{}", upstream::MARKET_META_FILE);
+    let mut entries = Vec::new();
+    let mut meta_sha: Option<String> = None;
+    for item in tree["tree"].as_array().into_iter().flatten() {
+        if item["type"] != "blob" {
+            continue;
+        }
+        let Some(path) = item["path"].as_str() else {
+            continue;
+        };
+        if !path.starts_with(&prefix) {
+            continue;
+        }
+        if path == meta_path {
+            meta_sha = item["sha"].as_str().map(str::to_string);
+        }
+        entries.push(json!({"path": path, "mode": "100644", "type": "blob", "sha": null}));
+    }
+    if entries.is_empty() {
+        return Err(AppError::Msg(format!("技能市场中不存在技能：{skill}")));
+    }
+    if let Some(sha) = meta_sha {
+        let blob = api.call(
+            "GET",
+            &format!("/repos/{owner}/{repo}/git/blobs/{sha}"),
+            None,
+        )?;
+        if let Some(content) = decode_github_blob(&blob)
+            && let Ok(metadata) = serde_json::from_str::<Publisher>(&content)
+        {
+            let metadata = sanitize_publisher(&metadata);
+            if !metadata.login.is_empty() {
+                ensure_publisher(Some(metadata), &publisher, "撤回发布")?;
+            }
+        }
+    }
+    let tree = api.post(
+        &format!("/repos/{target}/git/trees"),
+        json!({"base_tree": base_tree, "tree": entries}),
+    )?;
+    let tree_sha = sha_of(&tree, "sha")?;
+    let identity = json!({"name": login, "email": format!("{login}@users.noreply.github.com")});
+    let commit = api.post(
+        &format!("/repos/{target}/git/commits"),
+        json!({
+            "message": format!("sync: 撤回技能 {skill}"),
+            "tree": tree_sha,
+            "parents": [base_commit],
+            "author": identity,
+            "committer": identity,
+        }),
+    )?;
+    let commit_sha = sha_of(&commit, "sha")?;
+    if can_push {
+        api.call(
+            "PATCH",
+            &format!("/repos/{owner}/{repo}/git/refs/heads/{default_branch}"),
+            Some(json!({"sha": commit_sha, "force": false})),
+        )?;
+        return Ok(PublishResult {
+            url: format!("https://github.com/{owner}/{repo}/commit/{commit_sha}"),
+            direct: true,
+        });
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+    let branch = format!("market/remove-{skill}-{stamp}");
+    api.post(
+        &format!("/repos/{target}/git/refs"),
+        json!({"ref": format!("refs/heads/{branch}"), "sha": commit_sha}),
+    )?;
+    let pr = api.post(
+        &format!("/repos/{owner}/{repo}/pulls"),
+        json!({
+            "title": format!("撤回技能 {skill}"),
+            "head": format!("{login}:{branch}"),
+            "base": default_branch,
+            "body": "由 Skill Manager 撤回技能，合并后会自动更新市场索引。",
+        }),
+    )?;
+    let url = pr["html_url"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| AppError::Msg("GitHub 没有返回 PR 链接".into()))?;
+    Ok(PublishResult { url, direct: false })
+}
+
+/// 按发布账号撤回市场技能：只有记录的发布账号可以撤回，已安装的用户不受影响
+pub fn withdraw(root: &Path, skill: &str, repo_input: &str) -> Result<PublishResult, AppError> {
+    if !scan::valid_name(skill) {
+        return Err(AppError::Msg("无效的技能名".into()));
+    }
+    let (repo_url, owner, repo) = normalize_repo(repo_input)?;
+    if repo_url.starts_with(GITEE_HOST) {
+        let publisher = gitee_identity()?;
+        return withdraw_gitee(root, skill, &repo_url, &owner, &repo, &publisher);
+    }
+    withdraw_github(skill, &owner, &repo)
 }
 
 #[cfg(test)]
@@ -1044,7 +1608,12 @@ mod tests {
             ),
             ("ref/a.md".to_string(), b"a".to_vec()),
         ];
-        let result = publish_gitee(&root, "alpha", &url, "me", "market", &payload).unwrap();
+        let publisher = Publisher {
+            provider: "gitee".into(),
+            login: "alice".into(),
+        };
+        let result =
+            publish_gitee(&root, "alpha", &url, "me", "market", &payload, &publisher).unwrap();
         assert!(result.direct);
         assert!(result.url.contains("/commit/"));
 
@@ -1066,9 +1635,153 @@ mod tests {
         assert_eq!(skills[0].name, "alpha");
         assert_eq!(skills[0].description, "A skill");
         assert_eq!(skills[0].category, "test");
+        assert_eq!(skills[0].publisher, "alice");
+        assert_eq!(skills[0].provider, "gitee");
         assert_eq!(skills[0].files, vec!["SKILL.md", "ref/a.md"]);
         assert!(skills[0].skill_md.contains("# Alpha"));
-        assert!(publish_gitee(&root, "alpha", &url, "me", "market", &payload).is_err());
+        assert!(
+            publish_gitee(&root, "alpha", &url, "me", "market", &payload, &publisher).is_err()
+        );
+    }
+
+    #[test]
+    fn allows_collaborator_update_but_only_publisher_can_withdraw() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote = tmp.path().join("market.git");
+        let init = Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .arg(&remote)
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        let url = format!("file:///{}", remote.to_string_lossy().replace('\\', "/"));
+        let root = tmp.path().join("central");
+        fs::create_dir_all(&root).unwrap();
+        let alice = Publisher {
+            provider: "gitee".into(),
+            login: "alice".into(),
+        };
+        let bob = Publisher {
+            provider: "gitee".into(),
+            login: "bob".into(),
+        };
+        let payload = vec![(
+            "SKILL.md".to_string(),
+            b"---\ndescription: A skill\n---\n# Alpha\n".to_vec(),
+        )];
+        publish_gitee(&root, "alpha", &url, "me", "market", &payload, &alice).unwrap();
+
+        let updated = vec![(
+            "SKILL.md".to_string(),
+            b"---\ndescription: A skill\n---\n# Alpha v2\n".to_vec(),
+        )];
+        publish_gitee(&root, "alpha", &url, "me", "market", &updated, &bob).unwrap();
+        let check = tmp.path().join("check-update");
+        let out = Command::new("git")
+            .args(["clone", "--quiet"])
+            .arg(&remote)
+            .arg(&check)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let skills = parse_index(&fs::read_to_string(check.join("index.json")).unwrap()).unwrap();
+        assert_eq!(skills[0].publisher, "alice");
+        assert!(skills[0].skill_md.contains("Alpha v2"));
+
+        let error = withdraw_gitee(&root, "alpha", &url, "me", "market", &bob)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("无权撤回发布"));
+        withdraw_gitee(&root, "alpha", &url, "me", "market", &alice).unwrap();
+
+        let check = tmp.path().join("check-withdraw");
+        let out = Command::new("git")
+            .args(["clone", "--quiet"])
+            .arg(&remote)
+            .arg(&check)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!check.join("skills/alpha").exists());
+        let skills = parse_index(&fs::read_to_string(check.join("index.json")).unwrap()).unwrap();
+        assert!(skills.is_empty());
+    }
+
+    #[test]
+    fn blocks_stale_publish_and_updates_local_source_after_publish() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote = tmp.path().join("market.git");
+        let init = Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .arg(&remote)
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        let url = format!("file:///{}", remote.to_string_lossy().replace('\\', "/"));
+        let alice = Publisher {
+            provider: "gitee".into(),
+            login: "alice".into(),
+        };
+        let bob = Publisher {
+            provider: "gitee".into(),
+            login: "bob".into(),
+        };
+        let v1 = vec![(
+            "SKILL.md".to_string(),
+            b"---\ndescription: A skill\n---\n# Alpha v1\n".to_vec(),
+        )];
+        let v2 = vec![(
+            "SKILL.md".to_string(),
+            b"---\ndescription: A skill\n---\n# Alpha v2\n".to_vec(),
+        )];
+        let v3 = vec![(
+            "SKILL.md".to_string(),
+            b"---\ndescription: A skill\n---\n# Alpha v3\n".to_vec(),
+        )];
+
+        let alice_root = tmp.path().join("alice");
+        fs::create_dir_all(alice_root.join("alpha")).unwrap();
+        fs::write(alice_root.join("alpha/SKILL.md"), &v1[0].1).unwrap();
+        publish_gitee(&alice_root, "alpha", &url, "me", "market", &v1, &alice).unwrap();
+        let first = upstream::read_source(&alice_root.join("alpha")).unwrap();
+        assert_eq!(first.repo, url);
+        assert_eq!(first.subdir, "skills/alpha");
+        assert!(!first.commit.is_empty());
+
+        // B 从市场安装 v1，本地优化后又基于该版本发布
+        let bob_root = tmp.path().join("bob");
+        fs::create_dir_all(&bob_root).unwrap();
+        install_from(&bob_root, &url, "alpha").unwrap();
+        fs::write(bob_root.join("alpha/SKILL.md"), &v2[0].1).unwrap();
+
+        // A 先发布了 v3，B 基于旧版本发布应被拦截
+        fs::write(alice_root.join("alpha/SKILL.md"), &v3[0].1).unwrap();
+        publish_gitee(&alice_root, "alpha", &url, "me", "market", &v3, &alice).unwrap();
+        let error = publish_gitee(&bob_root, "alpha", &url, "me", "market", &v2, &bob)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("已有新版本"));
+
+        // 重新安装到最新 v3 后再修改发布，发布成功且本地来源提交已同步
+        let bob_latest = tmp.path().join("bob-latest");
+        fs::create_dir_all(&bob_latest).unwrap();
+        install_from(&bob_latest, &url, "alpha").unwrap();
+        let v4 = vec![(
+            "SKILL.md".to_string(),
+            b"---\ndescription: A skill\n---\n# Alpha v4 by bob\n".to_vec(),
+        )];
+        fs::write(bob_latest.join("alpha/SKILL.md"), &v4[0].1).unwrap();
+        let before = upstream::read_source(&bob_latest.join("alpha")).unwrap();
+        publish_gitee(&bob_latest, "alpha", &url, "me", "market", &v4, &bob).unwrap();
+        let after = upstream::read_source(&bob_latest.join("alpha")).unwrap();
+        assert_ne!(before.commit, after.commit);
+        assert_eq!(
+            after.files.get("SKILL.md"),
+            upstream::hash_files(&bob_latest.join("alpha"))
+                .unwrap()
+                .get("SKILL.md")
+        );
+        assert!(upstream::check_updates(&bob_latest).updates.is_empty());
     }
 
     #[test]
