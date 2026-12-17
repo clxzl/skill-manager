@@ -334,12 +334,60 @@ code {
   height: 100dvh;
   overflow: hidden;
   background: transparent;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
 }
 .page {
-  height: 100%;
+  flex: 1;
+  min-height: 0;
   overflow: auto;
   padding: 32px 40px 40px;
   scrollbar-width: thin;
+}
+.update-banner + .page {
+  padding-top: 20px;
+}
+.update-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin: 18px 40px 0;
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--line2);
+  box-shadow: var(--shadow-card);
+  flex: none;
+}
+.update-ic {
+  background: rgba(0, 113, 227, 0.09);
+  color: var(--blue-text);
+}
+.update-banner-copy {
+  flex: 1;
+  min-width: 0;
+}
+.update-banner-copy b {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+}
+.update-banner-copy > p {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink2);
+  margin-top: 3px;
+}
+.update-banner-copy .update-notes {
+  margin-top: 6px;
+  max-height: 96px;
+}
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
 }
 .page::-webkit-scrollbar {
   width: 10px;
@@ -1532,12 +1580,33 @@ svg.i.spin {
   overflow: auto;
   background: var(--surface-2);
   border-radius: 8px;
-  font-family: inherit;
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.55;
   color: var(--ink2);
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
+  scrollbar-width: thin;
+}
+.update-notes p + p {
+  margin-top: 2px;
+}
+.update-notes .note-head {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.update-notes .note-item {
+  position: relative;
+  padding-left: 10px;
+}
+.update-notes .note-item::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 0.72em;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: var(--muted-2);
 }
 .update-progress {
   margin-top: 10px;

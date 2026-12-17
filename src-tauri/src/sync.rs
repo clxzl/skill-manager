@@ -319,6 +319,16 @@ fn credential_saved(url: &str) -> bool {
     })
 }
 
+/// 读取系统凭据管理器里某个站点保存的令牌，没有则返回 None
+pub(crate) fn credential_token(url: &str) -> Option<String> {
+    let out = credential("fill", url, "", None).ok()?;
+    let token = out
+        .lines()
+        .find_map(|line| line.strip_prefix("password="))
+        .map(|value| value.trim().to_string())?;
+    (!token.is_empty()).then_some(token)
+}
+
 /// 从系统凭据管理器读取 github.com 的访问令牌，用于市场发布 API
 pub(crate) fn github_token() -> Result<String, AppError> {
     let out = credential("fill", "https://github.com", "", None).map_err(|_| {

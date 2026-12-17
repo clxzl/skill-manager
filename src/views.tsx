@@ -94,6 +94,38 @@ export type AppUpdateState =
   | { status: "installing"; version: string }
   | { status: "error"; message: string };
 
+export function UpdateNotes({ body, className }: { body: string; className?: string }) {
+  const lines = body
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return null;
+  return (
+    <div className={`update-notes${className ? ` ${className}` : ""}`}>
+      {lines.map((line, index) => {
+        const heading = /^#{1,6}\s+/.test(line);
+        const item = /^([-*+]|\d+\.)\s+/.test(line);
+        const text = line
+          .replace(/^#{1,6}\s+/, "")
+          .replace(/^([-*+]|\d+\.)\s+/, "")
+          .replace(/\*\*([^*]+)\*\*/g, "$1");
+        return (
+          <p key={index} className={heading ? "note-head" : item ? "note-item" : "note-line"}>
+            {text}
+          </p>
+        );
+      })}
+    </div>
+  );
+}
+
+function matchesSearch(query: string, fields: (string | null | undefined)[]): boolean {
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (terms.length === 0) return true;
+  const haystack = fields.filter(Boolean).join("\n").toLowerCase();
+  return terms.every((term) => haystack.includes(term));
+}
+
 function SkillIcon({ skill, index, big }: { skill: { name: string }; index: number; big?: boolean }) {
   const style = { "--c": skillColor(index) } as CSSProperties;
   return (
@@ -201,7 +233,7 @@ export function Library({
     };
   }, [menuOpen]);
   const filtered = data.skills.filter((skill) =>
-    skill.name.toLowerCase().includes(filters.query.trim().toLowerCase())
+    matchesSearch(filters.query, [skill.name, skill.description, skill.category, skill.source?.repo])
     && (!filters.favorites || skill.favorite)
     && (categoryFilter === "*" || categoryFilter === (skill.category ? "category:" + skill.category : "")),
   );
@@ -225,8 +257,8 @@ export function Library({
             <input
               value={filters.query}
               onChange={(event) => onFilters({ ...filters, query: event.currentTarget.value })}
-              placeholder="搜索技能"
-              aria-label="搜索技能"
+              placeholder="搜索名称、描述或分类"
+              aria-label="搜索名称、描述或分类"
             />
           </label>
         </div>
@@ -1526,13 +1558,9 @@ export function MarketView({
   ];
   const categoryLabel =
     categoryOptions.find((option) => option.value === categoryFilter)?.label ?? "全部分类";
-  const needle = query.trim().toLowerCase();
   const filtered = skills.filter(
     (skill) =>
-      (!needle ||
-        skill.name.toLowerCase().includes(needle) ||
-        skill.description.toLowerCase().includes(needle) ||
-        skill.author.toLowerCase().includes(needle)) &&
+      matchesSearch(query, [skill.name, skill.description, skill.category, skill.author]) &&
       (categoryFilter === "*" ||
         categoryFilter === (skill.category ? "category:" + skill.category : "")),
   );
@@ -1556,8 +1584,8 @@ export function MarketView({
             <input
               value={query}
               onChange={(event) => setQuery(event.currentTarget.value)}
-              placeholder="搜索技能"
-              aria-label="搜索市场技能"
+              placeholder="搜索名称、描述或分类"
+              aria-label="搜索市场技能（名称、描述或分类）"
             />
           </label>
         </div>
@@ -1607,7 +1635,7 @@ export function MarketView({
           <div className="empty">
             <Icon name="cloud" />
             <b>正在加载市场…</b>
-            <p>从 GitHub 读取技能索引。</p>
+            <p>从市场仓库读取技能索引。</p>
           </div>
         )}
         {!loading && error && (
@@ -2329,10 +2357,10 @@ export function Settings({
           <div className="setrow">
             <div className="s-t">
               <b>市场仓库</b>
-              <p>GitHub 仓库，main 分支的 index.json 为市场索引；有推送权限时发布技能会直接提交到默认分支，否则创建 PR。</p>
+              <p>GitHub / Gitee 仓库，main（Gitee 兼容 master）分支的 index.json 为市场索引；发布到 GitHub 时有推送权限会直接提交到默认分支，否则创建 PR。</p>
             </div>
             <span className="val">
-              <code>{marketRepo ? marketRepo.replace("https://github.com/", "") : "—"}</code>
+              <code>{marketRepo ? marketRepo.replace(/^https:\/\//, "") : "—"}</code>
             </span>
             <button className="btn secondary" onClick={onChangeMarketRepo}>
               更改
@@ -2450,7 +2478,7 @@ export function Settings({
                   {releaseDate ? `发布于 ${releaseDate}。` : ""}
                   从 GitHub Releases 下载并安装，完成后应用会自动重启。
                 </p>
-                {appUpdate.body && <pre className="update-notes">{appUpdate.body}</pre>}
+                {appUpdate.body && <UpdateNotes body={appUpdate.body} />}
               </div>
               <button className="btn primary" onClick={onInstallAppUpdate}>
                 <Icon name="download" />

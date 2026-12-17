@@ -14,6 +14,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -37,6 +40,23 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Generate release notes
+        id: notes
+        shell: bash
+        run: |
+          prev=$(git tag --sort=-v:refname | grep -v "^${GITHUB_REF_NAME}$" | head -n 1 || true)
+          if [ -n "$prev" ]; then range="${prev}..HEAD"; else range="HEAD"; fi
+          commits=$(git log "$range" --no-merges --pretty=format:"- %s")
+          {
+            echo "notes<<EOF"
+            echo "## ${GITHUB_REF_NAME} 更新内容"
+            echo
+            echo "${commits:-（无提交记录）}"
+            echo
+            echo "Windows x64 安装包；应用内在线升级会读取本 Release 的 latest.json。"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build and publish release
         uses: tauri-apps/tauri-action@v0
         env:
@@ -45,7 +65,7 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "Skill Manager ${{ github.ref_name }}"
-          releaseBody: "Windows x64 安装包；应用内在线升级会读取本 Release 的 latest.json。"
+          releaseBody: ${{ steps.notes.outputs.notes }}
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true

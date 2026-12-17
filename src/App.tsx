@@ -12,7 +12,9 @@ import {
   currentAppVersion,
   createLink,
   deleteArchived,
+  formatDate,
   formatHome,
+  formatSize,
   getMarketRepo,
   marketInstall,
   marketPublish,
@@ -50,6 +52,7 @@ import {
   Settings,
   SyncView,
   Targets,
+  UpdateNotes,
   type AppUpdateState,
 } from "./views";
 import "./styles.css";
@@ -78,6 +81,9 @@ const NAV: { id: View; label: string; icon: IconName; tint: string }[] = [
   { id: "settings", label: "设置", icon: "gear", tint: "gray" },
 ];
 
+const DISMISSED_UPDATE_KEY = "dismissedUpdateVersion";
+const UPDATE_CHECK_INTERVAL = 4 * 60 * 60 * 1000;
+
 export default function App() {
   const [data, setData] = useState<ScanResult | null>(null);
   const [sync, setSync] = useState<SyncStatus | null>(null);
@@ -97,6 +103,13 @@ export default function App() {
   const [marketRepo, setMarketRepo] = useState("");
   const [appVersion, setAppVersion] = useState<string | null>(null);
   const [appUpdate, setAppUpdate] = useState<AppUpdateState>({ status: "idle" });
+  const [dismissedUpdate, setDismissedUpdate] = useState(() => {
+    try {
+      return window.localStorage.getItem(DISMISSED_UPDATE_KEY) ?? "";
+    } catch {
+      return "";
+    }
+  });
   const appUpdateRef = useRef<AppUpdateHandle | null>(null);
   const appUpdateBusyRef = useRef(false);
   const toastTimer = useRef<number | undefined>(undefined);
@@ -153,8 +166,9 @@ export default function App() {
         if (!silent) showToast("正在检查更新…");
         return;
       }
+      if (silent && appUpdateRef.current) return;
       appUpdateBusyRef.current = true;
-      setAppUpdate({ status: "checking" });
+      if (!silent) setAppUpdate({ status: "checking" });
       try {
         const update = await checkAppUpdate();
         const previous = appUpdateRef.current;
@@ -173,12 +187,12 @@ export default function App() {
         });
         showToast(
           silent
-            ? `发现新版本 v${update.version}，可在「设置 › 软件更新」中安装`
+            ? `发现新版本 v${update.version}，请查看更新内容并安装`
             : `发现新版本 v${update.version}`,
         );
       } catch (error) {
         if (silent) {
-          setAppUpdate({ status: "idle" });
+          setAppUpdate((prev) => (prev.status === "available" ? prev : { status: "idle" }));
         } else {
           const message = String(error);
           setAppUpdate({ status: "error", message });
@@ -190,6 +204,15 @@ export default function App() {
     },
     [showToast],
   );
+
+  const dismissAppUpdate = useCallback((version: string) => {
+    setDismissedUpdate(version);
+    try {
+      window.localStorage.setItem(DISMISSED_UPDATE_KEY, version);
+    } catch {
+      // 无法持久化时只在本次会话隐藏
+    }
+  }, []);
 
   const installAppUpdate = useCallback(async () => {
     const update = appUpdateRef.current;
@@ -225,7 +248,11 @@ export default function App() {
 
   useEffect(() => {
     const timer = window.setTimeout(() => void runAppUpdateCheck(true), 1500);
-    return () => window.clearTimeout(timer);
+    const interval = window.setInterval(() => void runAppUpdateCheck(true), UPDATE_CHECK_INTERVAL);
+    return () => {
+      window.clearTimeout(timer);
+      window.clearInterval(interval);
+    };
   }, [runAppUpdateCheck]);
 
   useEffect(() => {
@@ -603,6 +630,10 @@ export default function App() {
   };
 
   const publishToMarket = (name: string) => {
+    if (marketRepo.startsWith("https://gitee.com/")) {
+      showToast("Gitee 市场暂不支持应用内发布，请手动复制技能目录并更新 index.json");
+      return;
+    }
     setSheet({
       title: `发布 ${name} 到技能市场？`,
       desc: "技能文件会直接提交到市场仓库的默认分支，发布后其他人即可在「技能市场」安装；没有推送权限时仍会创建 Pull Request。",
@@ -629,8 +660,8 @@ export default function App() {
     setSheetInput(marketRepo);
     setSheet({
       title: "设置市场仓库",
-      desc: "输入 GitHub 仓库地址（owner/repo 或完整链接）。市场索引 index.json 位于该仓库 main 分支。",
-      inputPlaceholder: "owner/repo 或 https://github.com/owner/repo",
+      desc: "输入 GitHub 或 Gitee 仓库地址（owner/repo 或完整链接）。市场索引 index.json 位于该仓库 main 分支（Gitee 兼容 master）。",
+      inputPlaceholder: "owner/repo、https://github.com/owner/repo 或 https://gitee.com/owner/repo",
       confirmLabel: "保存",
       onConfirm: async (input) => {
         try {
@@ -810,6 +841,21 @@ export default function App() {
     );
   };
 
+  const updateBannerVisible =
+    (appUpdate.status === "available" ||
+      appUpdate.status === "downloading" ||
+      appUpdate.status === "installing") &&
+    appUpdate.version !== dismissedUpdate;
+  const updateReleaseTimestamp =
+    appUpdate.status === "available" && appUpdate.date ? Date.parse(appUpdate.date) : NaN;
+  const updateReleaseDate = Number.isNaN(updateReleaseTimestamp)
+    ? ""
+    : formatDate(Math.floor(updateReleaseTimestamp / 1000));
+  const updateProgress =
+    appUpdate.status === "downloading" && appUpdate.total && appUpdate.total > 0
+      ? Math.min(100, Math.round((appUpdate.downloaded / appUpdate.total) * 100))
+      : null;
+
   return (
     <div className="app">
       <aside className="sidebar">
@@ -861,6 +907,60 @@ export default function App() {
         </div>
       </aside>
       <main className="main">
+        {updateBannerVisible && (
+          <div className="update-banner" role="status">
+            <span className="alert-ic update-ic">
+              <Icon name="download" />
+            </span>
+            <div className="update-banner-copy">
+              <b>
+                发现新版本 v{appUpdate.version}
+                {appUpdate.status === "available" && updateReleaseDate
+                  ? ` · 发布于 ${updateReleaseDate}`
+                  : ""}
+              </b>
+              {appUpdate.status === "available" &&
+                (appUpdate.body ? (
+                  <UpdateNotes body={appUpdate.body} className="compact" />
+                ) : (
+                  <p>点击「下载并安装」获取新版本，完成后应用会自动重启。</p>
+                ))}
+              {appUpdate.status === "downloading" && (
+                <>
+                  <p>
+                    正在下载 {formatSize(appUpdate.downloaded)}
+                    {appUpdate.total ? ` / ${formatSize(appUpdate.total)}` : ""}
+                    {updateProgress === null ? "" : ` · ${updateProgress}%`}
+                  </p>
+                  <div
+                    className={`update-progress${updateProgress === null ? " indeterminate" : ""}`}
+                    role="progressbar"
+                    aria-label="下载进度"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={updateProgress ?? undefined}
+                  >
+                    <i style={updateProgress === null ? undefined : { width: `${updateProgress}%` }} />
+                  </div>
+                </>
+              )}
+              {appUpdate.status === "installing" && (
+                <p>安装程序会关闭应用并自动重启，请稍候。</p>
+              )}
+            </div>
+            {appUpdate.status === "available" && (
+              <div className="update-banner-actions">
+                <button className="btn primary" onClick={() => void installAppUpdate()}>
+                  <Icon name="download" />
+                  下载并安装
+                </button>
+                <button className="btn ghost" onClick={() => dismissAppUpdate(appUpdate.version)}>
+                  稍后
+                </button>
+              </div>
+            )}
+          </div>
+        )}
         {loadError ? (
           <div className="page">
             <div className="errorpage">

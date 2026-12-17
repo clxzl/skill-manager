@@ -72,6 +72,7 @@ pub(crate) fn write_source(dir: &Path, source: &SkillSource) -> Result<(), AppEr
 fn git() -> Command {
     let mut command = Command::new("git");
     command
+        .args(["-c", "credential.helper=", "-c", "credential.helper=manager"])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never");
     #[cfg(windows)]

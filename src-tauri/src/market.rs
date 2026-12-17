@@ -54,19 +54,24 @@ struct MarketIndex {
     skills: Vec<MarketSkill>,
 }
 
-/// 规范化市场地址为 https://github.com/owner/repo，返回（地址, owner, repo）
+const GITHUB_HOST: &str = "https://github.com";
+const GITEE_HOST: &str = "https://gitee.com";
+
+/// 规范化市场地址为 https://github.com/owner/repo 或 https://gitee.com/owner/repo，返回（地址, owner, repo）
 pub fn normalize_repo(input: &str) -> Result<(String, String, String), AppError> {
     let trimmed = input.trim().trim_end_matches('/');
-    let rest = if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
-        rest
+    let (host, rest) = if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
+        (GITHUB_HOST, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("https://gitee.com/") {
+        (GITEE_HOST, rest)
     } else if !trimmed.contains("://")
         && !trimmed.contains('@')
         && !trimmed.chars().any(char::is_whitespace)
     {
-        trimmed
+        (GITHUB_HOST, trimmed)
     } else {
         return Err(AppError::Msg(
-            "市场仅支持 GitHub 仓库：owner/repo 或 https://github.com/owner/repo".into(),
+            "市场仅支持 GitHub / Gitee 仓库：owner/repo、https://github.com/owner/repo 或 https://gitee.com/owner/repo".into(),
         ));
     };
     let mut parts = rest.split('/');
@@ -81,14 +86,10 @@ pub fn normalize_repo(input: &str) -> Result<(String, String, String), AppError>
     };
     if parts.next().is_some() || !valid(owner) || !valid(repo) {
         return Err(AppError::Msg(
-            "市场地址无效，应为 owner/repo 或 https://github.com/owner/repo".into(),
+            "市场地址无效，应为 owner/repo 或 GitHub / Gitee 仓库链接".into(),
         ));
     }
-    Ok((
-        format!("https://github.com/{owner}/{repo}"),
-        owner.to_string(),
-        repo.to_string(),
-    ))
+    Ok((format!("{host}/{owner}/{repo}"), owner.to_string(), repo.to_string()))
 }
 
 fn truncate_chars(text: &str, max: usize) -> String {
@@ -129,31 +130,156 @@ fn http_agent() -> ureq::Agent {
         .build()
 }
 
-pub fn catalog(repo_input: &str) -> Result<MarketCatalog, AppError> {
-    let (repo, owner, name) = normalize_repo(repo_input)?;
-    let url = format!("https://raw.githubusercontent.com/{owner}/{name}/{INDEX_BRANCH}/index.json");
-    let response = http_agent().get(&url).call();
-    let mut text = String::new();
-    match response {
+enum FetchError {
+    Status(u16),
+    Transport(String),
+    TooLarge,
+    Io(String),
+}
+
+fn fetch_text(agent: &ureq::Agent, url: &str) -> Result<String, FetchError> {
+    match agent.get(url).call() {
         Ok(resp) => {
+            let mut text = String::new();
             resp.into_reader()
                 .take(MAX_INDEX_BYTES + 1)
                 .read_to_string(&mut text)
-                .map_err(|error| AppError::Msg(format!("读取市场索引失败：{error}")))?;
+                .map_err(|error| FetchError::Io(format!("读取市场索引失败：{error}")))?;
             if text.len() as u64 > MAX_INDEX_BYTES {
-                return Err(AppError::Msg("市场索引过大".into()));
+                return Err(FetchError::TooLarge);
             }
+            Ok(text)
         }
-        Err(ureq::Error::Status(404, _)) => {
+        Err(ureq::Error::Status(code, _)) => Err(FetchError::Status(code)),
+        Err(ureq::Error::Transport(error)) => Err(FetchError::Transport(error.to_string())),
+    }
+}
+
+fn valid_gitee_branch(branch: &str) -> bool {
+    !branch.is_empty()
+        && branch.len() <= 120
+        && !branch.contains("..")
+        && branch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+}
+
+fn fetch_gitee_index_with_token(
+    agent: &ureq::Agent,
+    owner: &str,
+    name: &str,
+    token: &str,
+) -> Result<String, AppError> {
+    let base = format!("https://gitee.com/api/v5/repos/{owner}/{name}");
+    let info = match fetch_text(agent, &format!("{base}?access_token={token}")) {
+        Ok(text) => text,
+        Err(FetchError::Status(code)) => {
+            return Err(AppError::Msg(format!(
+                "读取 Gitee 仓库信息失败：HTTP {code}（请检查凭据是否有该仓库权限，或仓库地址是否正确）"
+            )));
+        }
+        Err(FetchError::Transport(_)) => {
+            return Err(AppError::Msg("无法连接 Gitee".into()));
+        }
+        Err(FetchError::TooLarge) => return Err(AppError::Msg("市场索引过大".into())),
+        Err(FetchError::Io(error)) => return Err(AppError::Msg(error)),
+    };
+    let branch = serde_json::from_str::<Value>(&info)
+        .ok()
+        .and_then(|value| value["default_branch"].as_str().map(str::to_string))
+        .filter(|branch| valid_gitee_branch(branch))
+        .unwrap_or_else(|| INDEX_BRANCH.to_string());
+    let url = format!("{base}/contents/index.json?ref={branch}&access_token={token}");
+    let body = match fetch_text(agent, &url) {
+        Ok(text) => text,
+        Err(FetchError::Status(404)) => {
             return Err(AppError::Msg(
-                "市场仓库还没有 index.json，请确认市场模板已推送且默认分支为 main".into(),
+                "Gitee 市场仓库还没有 index.json，请确认已推送到默认分支".into(),
             ));
         }
-        Err(ureq::Error::Status(code, _)) => {
-            return Err(AppError::Msg(format!("读取市场索引失败：HTTP {code}")));
+        Err(FetchError::Status(code)) => {
+            return Err(AppError::Msg(format!("读取 Gitee 市场索引失败：HTTP {code}")));
         }
-        Err(error) => return Err(AppError::Msg(format!("无法连接 GitHub：{error}"))),
+        Err(FetchError::Transport(_)) => {
+            return Err(AppError::Msg("无法连接 Gitee".into()));
+        }
+        Err(FetchError::TooLarge) => return Err(AppError::Msg("市场索引过大".into())),
+        Err(FetchError::Io(error)) => return Err(AppError::Msg(error)),
+    };
+    let value: Value = serde_json::from_str(&body)
+        .map_err(|error| AppError::Msg(format!("Gitee 返回的索引格式无效：{error}")))?;
+    let content = value["content"]
+        .as_str()
+        .ok_or_else(|| AppError::Msg("Gitee 返回的索引缺少内容".into()))?;
+    let cleaned: String = content.chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(cleaned)
+        .map_err(|error| AppError::Msg(format!("Gitee 索引解码失败：{error}")))?;
+    if bytes.len() as u64 > MAX_INDEX_BYTES {
+        return Err(AppError::Msg("市场索引过大".into()));
     }
+    String::from_utf8(bytes).map_err(|_| AppError::Msg("Gitee 索引不是有效的 UTF-8 文本".into()))
+}
+
+fn fetch_gitee_index(owner: &str, name: &str) -> Result<String, AppError> {
+    let agent = http_agent();
+    let mut failure = String::from("未找到 index.json");
+    for branch in [INDEX_BRANCH, "master"] {
+        let url = format!("https://gitee.com/{owner}/{name}/raw/{branch}/index.json");
+        match fetch_text(&agent, &url) {
+            Ok(text) => return Ok(text),
+            Err(FetchError::Status(404)) => {
+                failure = "默认分支 main/master 上都没有 index.json".into();
+            }
+            Err(FetchError::Status(code)) => {
+                failure = format!("HTTP {code}");
+                break;
+            }
+            Err(FetchError::Transport(error)) => {
+                return Err(AppError::Msg(format!("无法连接 Gitee：{error}")));
+            }
+            Err(FetchError::TooLarge) => return Err(AppError::Msg("市场索引过大".into())),
+            Err(FetchError::Io(error)) => return Err(AppError::Msg(error)),
+        }
+    }
+    if let Some(token) = sync::credential_token(GITEE_HOST) {
+        return fetch_gitee_index_with_token(&agent, owner, name, &token);
+    }
+    Err(AppError::Msg(format!(
+        "读取 Gitee 市场索引失败（{failure}）。请确认仓库地址正确且包含 index.json；私有仓库需先在「同步」页连接 Gitee 仓库并保存访问令牌"
+    )))
+}
+
+pub fn catalog(repo_input: &str) -> Result<MarketCatalog, AppError> {
+    let (repo, owner, name) = normalize_repo(repo_input)?;
+    let text = if repo.starts_with(GITEE_HOST) {
+        fetch_gitee_index(&owner, &name)?
+    } else {
+        let url = format!("https://raw.githubusercontent.com/{owner}/{name}/{INDEX_BRANCH}/index.json");
+        let response = http_agent().get(&url).call();
+        let mut text = String::new();
+        match response {
+            Ok(resp) => {
+                resp.into_reader()
+                    .take(MAX_INDEX_BYTES + 1)
+                    .read_to_string(&mut text)
+                    .map_err(|error| AppError::Msg(format!("读取市场索引失败：{error}")))?;
+                if text.len() as u64 > MAX_INDEX_BYTES {
+                    return Err(AppError::Msg("市场索引过大".into()));
+                }
+            }
+            Err(ureq::Error::Status(404, _)) => {
+                return Err(AppError::Msg(
+                    "市场仓库还没有 index.json，请确认市场模板已推送且默认分支为 main".into(),
+                ));
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(AppError::Msg(format!("读取市场索引失败：HTTP {code}")));
+            }
+            Err(error) => return Err(AppError::Msg(format!("无法连接 GitHub：{error}"))),
+        }
+        text
+    };
     Ok(MarketCatalog {
         repo,
         skills: parse_index(&text)?,
@@ -285,7 +411,12 @@ fn ensure_fork(api: &GitHub, owner: &str, repo: &str, login: &str) -> Result<Str
 
 /// 将中央库技能发布到市场：有推送权限时直接提交默认分支，否则创建 PR
 pub fn publish(root: &Path, skill: &str, repo_input: &str) -> Result<PublishResult, AppError> {
-    let (_, owner, repo) = normalize_repo(repo_input)?;
+    let (repo_url, owner, repo) = normalize_repo(repo_input)?;
+    if repo_url.starts_with(GITEE_HOST) {
+        return Err(AppError::Msg(format!(
+            "Gitee 市场暂不支持应用内发布，请手动把技能目录复制到市场仓库的 skills/{skill}/ 并更新 index.json"
+        )));
+    }
     let dir = scan::skill_dir(root, skill)?;
     if fs::symlink_metadata(root.join(skill)).is_ok_and(|md| md.file_type().is_symlink()) {
         return Err(AppError::Msg("外部目录链接不能发布，请先把技能放入中央库".into()));
@@ -480,6 +611,43 @@ mod tests {
         assert!(normalize_repo("https://token@github.com/a/b").is_err());
         assert!(normalize_repo("a/b/c").is_err());
         assert!(normalize_repo("a/..").is_err());
+    }
+
+    #[test]
+    fn normalizes_gitee_repo_inputs() {
+        let expected = (
+            "https://gitee.com/tkxxkj/ka-skill-market".to_string(),
+            "tkxxkj".to_string(),
+            "ka-skill-market".to_string(),
+        );
+        assert_eq!(
+            normalize_repo("https://gitee.com/tkxxkj/ka-skill-market.git").unwrap(),
+            expected
+        );
+        assert_eq!(
+            normalize_repo("https://gitee.com/tkxxkj/ka-skill-market/").unwrap(),
+            expected
+        );
+        assert!(normalize_repo("https://gitee.com/tkxxkj").is_err());
+        assert!(normalize_repo("https://gitee.com/a/../b").is_err());
+    }
+
+    #[test]
+    fn publish_rejects_gitee_market() {
+        let tmp = tempfile::tempdir().unwrap();
+        let error = publish(tmp.path(), "alpha", "https://gitee.com/tkxxkj/ka-skill-market.git")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Gitee 市场暂不支持应用内发布"));
+    }
+
+    #[test]
+    fn accepts_only_safe_gitee_branches() {
+        assert!(valid_gitee_branch("main"));
+        assert!(valid_gitee_branch("release/v1.0"));
+        assert!(!valid_gitee_branch("../secret"));
+        assert!(!valid_gitee_branch("main?x=1"));
+        assert!(!valid_gitee_branch(""));
     }
 
     #[test]
