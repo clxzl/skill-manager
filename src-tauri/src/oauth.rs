@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,9 @@ const GITEE_SECRET_KEY: &str = "gitee-client-secret";
 const GITHUB_HOST: &str = "https://github.com";
 const GITEE_HOST: &str = "https://gitee.com";
 pub const DEFAULT_GITEE_REDIRECT_URI: &str = "http://127.0.0.1:17890/oauth/callback";
+/// 访问令牌到期前提前刷新，避免请求正好撞上过期时间
+const GITEE_REFRESH_LEEWAY_SECS: i64 = 300;
+static GITEE_REFRESH_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -146,6 +150,16 @@ fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn gitee_token_needs_refresh(token: &GiteeToken, now: i64) -> bool {
+    token.expires_at > 0 && now.saturating_add(GITEE_REFRESH_LEEWAY_SECS) >= token.expires_at
+}
+
+fn lock_gitee_refresh() -> MutexGuard<'static, ()> {
+    GITEE_REFRESH_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub fn has_gitee_secret() -> bool {
@@ -640,6 +654,69 @@ fn save_gitee_record(record: &GiteeToken) -> Result<(), AppError> {
     Ok(())
 }
 
+fn apply_gitee_refresh_response(
+    record: &mut GiteeToken,
+    value: &Value,
+    now: i64,
+) -> Result<(), AppError> {
+    let access_token = value["access_token"]
+        .as_str()
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| {
+            AppError::Msg(format!(
+                "Gitee 刷新令牌失败：{}",
+                error_text(value).unwrap_or_else(|| "未知错误".into())
+            ))
+        })?;
+    let expires_in = value_i64(&value["expires_in"]).unwrap_or(0);
+    record.access_token = access_token.to_string();
+    if let Some(refresh) = value["refresh_token"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+    {
+        record.refresh_token = refresh.to_string();
+    }
+    record.expires_at = if expires_in > 0 {
+        now.saturating_add(expires_in)
+    } else {
+        0
+    };
+    Ok(())
+}
+
+fn refresh_gitee_record_locked(
+    config: &OAuthConfig,
+    mut record: GiteeToken,
+) -> Result<GiteeToken, AppError> {
+    if record.refresh_token.trim().is_empty() {
+        return Err(AppError::Msg(
+            "Gitee 登录信息缺少 refresh_token，请退出后重新登录".into(),
+        ));
+    }
+    let client_id = config.gitee_client_id.trim();
+    if client_id.is_empty() {
+        return Err(AppError::Msg("未配置 Gitee OAuth 应用的 client_id".into()));
+    }
+    let client_secret = read_secret(GITEE_SECRET_KEY).ok_or_else(|| {
+        AppError::Msg("未找到 Gitee OAuth 应用的 client_secret，请在设置中重新填写".into())
+    })?;
+    let redirect_uri = config.gitee_redirect();
+    let value = post_form(
+        "https://gitee.com/oauth/token",
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", record.refresh_token.as_str()),
+            ("client_id", client_id),
+            ("redirect_uri", redirect_uri.as_str()),
+            ("client_secret", &client_secret),
+        ],
+        "Gitee 刷新令牌",
+    )?;
+    apply_gitee_refresh_response(&mut record, &value, now_unix())?;
+    save_gitee_record(&record)?;
+    Ok(record)
+}
+
 fn exchange_gitee_code(
     client_id: &str,
     client_secret: &str,
@@ -722,57 +799,30 @@ pub fn gitee_login(
 }
 
 pub fn gitee_refresh(config: &OAuthConfig) -> Result<(), AppError> {
-    let raw = read_secret(GITEE_KEY)
-        .ok_or_else(|| AppError::Msg("尚未登录 Gitee".into()))?;
-    let mut record: GiteeToken = serde_json::from_str(&raw)
-        .map_err(|error| AppError::Msg(format!("读取 Gitee 登录信息失败：{error}")))?;
-    if record.refresh_token.is_empty() {
-        return Err(AppError::Msg(
-            "Gitee 登录信息缺少 refresh_token，请退出后重新登录".into(),
-        ));
-    }
-    let client_id = config.gitee_client_id.trim();
-    if client_id.is_empty() {
-        return Err(AppError::Msg("未配置 Gitee OAuth 应用的 client_id".into()));
-    }
-    let client_secret = read_secret(GITEE_SECRET_KEY).ok_or_else(|| {
-        AppError::Msg("未找到 Gitee OAuth 应用的 client_secret，请在设置中重新填写".into())
-    })?;
-    let redirect_uri = config.gitee_redirect();
-    let value = post_form(
-        "https://gitee.com/oauth/token",
-        &[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", record.refresh_token.as_str()),
-            ("client_id", client_id),
-            ("redirect_uri", redirect_uri.as_str()),
-            ("client_secret", &client_secret),
-        ],
-        "Gitee 刷新令牌",
-    )?;
-    let access_token = value["access_token"]
-        .as_str()
-        .filter(|token| !token.is_empty())
-        .ok_or_else(|| {
-            AppError::Msg(format!(
-                "Gitee 刷新令牌失败：{}",
-                error_text(&value).unwrap_or_else(|| "未知错误".into())
-            ))
-        })?;
-    let expires_in = value_i64(&value["expires_in"]).unwrap_or(0);
-    let (login, name) = fetch_gitee_user(access_token)?;
-    record.access_token = access_token.to_string();
-    if let Some(refresh) = value["refresh_token"].as_str().filter(|value| !value.is_empty()) {
-        record.refresh_token = refresh.to_string();
-    }
-    record.expires_at = if expires_in > 0 {
-        now_unix() + expires_in
-    } else {
-        0
+    let _guard = lock_gitee_refresh();
+    let record = read_gitee_token().ok_or_else(|| AppError::Msg("尚未登录 Gitee".into()))?;
+    refresh_gitee_record_locked(config, record)?;
+    Ok(())
+}
+
+/// 确保 Gitee OAuth 访问令牌可用：未登录时返回 `Ok(None)`；
+/// 令牌已过期或即将过期时使用 refresh_token 自动刷新，并同步更新系统凭据。
+pub fn ensure_gitee_token(config: &OAuthConfig) -> Result<Option<String>, AppError> {
+    let Some(record) = read_gitee_token() else {
+        return Ok(None);
     };
-    record.login = login;
-    record.name = name;
-    save_gitee_record(&record)
+    if !gitee_token_needs_refresh(&record, now_unix()) {
+        return Ok(Some(record.access_token));
+    }
+    let _guard = lock_gitee_refresh();
+    let Some(record) = read_gitee_token() else {
+        return Ok(None);
+    };
+    if !gitee_token_needs_refresh(&record, now_unix()) {
+        return Ok(Some(record.access_token));
+    }
+    let refreshed = refresh_gitee_record_locked(config, record)?;
+    Ok(Some(refreshed.access_token))
 }
 
 pub fn logout(provider: &str) -> Result<(), AppError> {
@@ -786,6 +836,7 @@ pub fn logout(provider: &str) -> Result<(), AppError> {
             Ok(())
         }
         "gitee" => {
+            let _guard = lock_gitee_refresh();
             let record = read_gitee_token();
             delete_secret(GITEE_KEY)?;
             if let Some(record) = record {
@@ -840,5 +891,57 @@ mod tests {
         assert_eq!(params.get("code").map(String::as_str), Some("abc/123"));
         assert_eq!(params.get("state").map(String::as_str), Some("deadbeef"));
         assert_eq!(params.get("empty").map(String::as_str), Some(""));
+    }
+
+    fn sample_gitee_token(expires_at: i64) -> GiteeToken {
+        GiteeToken {
+            access_token: "old-access".into(),
+            refresh_token: "old-refresh".into(),
+            expires_at,
+            login: "tester".into(),
+            name: "Tester".into(),
+        }
+    }
+
+    #[test]
+    fn detects_gitee_tokens_needing_refresh() {
+        assert!(!gitee_token_needs_refresh(&sample_gitee_token(0), 1_000));
+        assert!(!gitee_token_needs_refresh(&sample_gitee_token(1_301), 1_000));
+        assert!(gitee_token_needs_refresh(&sample_gitee_token(1_300), 1_000));
+        assert!(gitee_token_needs_refresh(&sample_gitee_token(1_000), 1_000));
+        assert!(gitee_token_needs_refresh(&sample_gitee_token(999), 1_000));
+    }
+
+    #[test]
+    fn applies_gitee_refresh_response() {
+        let mut token = sample_gitee_token(1);
+        let response = serde_json::json!({
+            "access_token": "new-access",
+            "refresh_token": "new-refresh",
+            "expires_in": 86400
+        });
+        apply_gitee_refresh_response(&mut token, &response, 1_000).unwrap();
+        assert_eq!(token.access_token, "new-access");
+        assert_eq!(token.refresh_token, "new-refresh");
+        assert_eq!(token.expires_at, 87_400);
+        assert_eq!(token.login, "tester");
+
+        let response = serde_json::json!({"access_token": "third", "expires_in": 60});
+        apply_gitee_refresh_response(&mut token, &response, 2_000).unwrap();
+        assert_eq!(token.access_token, "third");
+        assert_eq!(token.refresh_token, "new-refresh");
+        assert_eq!(token.expires_at, 2_060);
+    }
+
+    #[test]
+    fn rejects_gitee_refresh_response_without_access_token() {
+        let mut token = sample_gitee_token(1);
+        let response = serde_json::json!({"error": "invalid_grant"});
+        let error = apply_gitee_refresh_response(&mut token, &response, 2_000)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalid_grant"), "{error}");
+        assert_eq!(token.access_token, "old-access");
+        assert_eq!(token.expires_at, 1);
     }
 }

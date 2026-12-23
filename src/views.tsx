@@ -2737,7 +2737,7 @@ export function Settings({
               <p>
                 {oauth
                   ? oauth.gitee.configured
-                    ? `回调地址：${oauth.gitee.redirectUri}。请确保 OAuth 应用登记的回调地址一致。`
+                    ? `回调地址：${oauth.gitee.redirectUri}。请确保 OAuth 应用登记的回调地址一致；访问令牌过期前会自动刷新。`
                     : "未配置 OAuth 应用；点击「配置」填写 client_id、client_secret 和本机回调地址。"
                   : "正在读取 OAuth 状态…"}
               </p>
