@@ -19,8 +19,11 @@ jobs:
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
+    outputs:
+      merged: ${{ steps.merge.outputs.merged }}
     steps:
       - name: Auto merge pull request
+        id: merge
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -98,3 +101,10 @@ jobs:
           fi
 
           echo "Merged #$pr: $subject"
+          echo "merged=true" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: auto-merge
+    if: needs.auto-merge.outputs.merged == 'true'
+    uses: ./.github/workflows/auto-release.yml
+    secrets: inherit

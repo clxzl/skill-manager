@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to publish"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -15,6 +21,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
           fetch-tags: true
 
@@ -43,13 +50,15 @@ jobs:
       - name: Generate release notes
         id: notes
         shell: bash
+        env:
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
         run: |
-          prev=$(git tag --sort=-v:refname | grep -v "^${GITHUB_REF_NAME}$" | head -n 1 || true)
+          prev=$(git tag --sort=-v:refname | grep -v "^${TAG_NAME}$" | head -n 1 || true)
           if [ -n "$prev" ]; then range="${prev}..HEAD"; else range="HEAD"; fi
-          commits=$(git log "$range" --no-merges --pretty=format:"- %s")
+          commits=$(git log "$range" --no-merges --pretty=format:"- %s" | grep -v '^- sync: 版本升至' || true)
           {
             echo "notes<<EOF"
-            echo "## ${GITHUB_REF_NAME} 更新内容"
+            echo "## ${TAG_NAME} 更新内容"
             echo
             echo "${commits:-（无提交记录）}"
             echo
@@ -63,8 +72,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "Skill Manager ${{ github.ref_name }}"
+          tagName: ${{ inputs.tag || github.ref_name }}
+          releaseName: "Skill Manager ${{ inputs.tag || github.ref_name }}"
           releaseBody: ${{ steps.notes.outputs.notes }}
           releaseDraft: false
           prerelease: false

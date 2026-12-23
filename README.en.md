@@ -81,9 +81,9 @@ The first `pnpm tauri build` downloads the NSIS/WiX bundling tools automatically
 
 ### Publishing releases and in-app updates
 
-1. When packaging a release, update the version in `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`.
-2. Commit the change and push a `v*` tag (for example, `git tag v0.3.0 && git push origin v0.3.0`).
-3. The GitHub Actions `Release` workflow builds the Windows installers, signs them, publishes the GitHub Release, and uploads `latest.json`.
+1. When a change touching application code (`src/**`, `src-tauri/**`, `package.json`, and similar) is pushed to `main`, the `Auto Release` workflow bumps the patch version in `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`, commits `sync: 版本升至 <version>`, tags `v<version>`, and then calls the `Release` workflow to build and publish.
+2. Documentation-only or workflow-only changes do not trigger auto-release; commits whose message starts with `sync: 版本升至` or contains `[skip release]` are skipped too.
+3. You can still release manually: update the version files above, commit, and push a `v*` tag (for example, `git tag v0.3.0 && git push origin v0.3.0`). The GitHub Actions `Release` workflow builds the Windows installers, signs them, publishes the GitHub Release, and uploads `latest.json`.
 4. The app checks `https://github.com/clxzl/skill-manager/releases/latest/download/latest.json` and verifies installer signatures with `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`.
 
 Before using automated releases, add `TAURI_SIGNING_PRIVATE_KEY` to the repository's GitHub Actions secrets with the contents of the Tauri updater signing private key (for example `~/.tauri/skill-manager.key`, never commit it). Add `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` as well if the key has a password.

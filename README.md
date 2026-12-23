@@ -82,16 +82,16 @@ cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
 ### Pull Request 自动合并
 
 - 向 `main` 提交 PR 后会自动运行 `CI` 工作流（Frontend、Rust 两组检查）。
-- 检查通过且 PR 非草稿、与 `main` 无冲突时，`Auto Merge` 工作流会以 squash 方式自动合并，提交标题统一为 `sync: <PR 标题>`。
+- 检查通过且 PR 非草稿、与 `main` 无冲突时，`Auto Merge` 工作流会以 squash 方式自动合并，提交标题统一为 `sync: <PR 标题>`；合并成功后若涉及应用代码，会继续触发 `Auto Release` 自动发版（见下一节）。
 - 给 PR 添加 `hold` 标签可暂停自动合并。
 - 修改 `.github/**`、`market-template/.github/**`、`src-tauri/tauri.conf.json`、`src-tauri/tauri.updater.conf.json` 的 PR 需要维护者人工合并。
 - 存在冲突或合并失败时会评论提示，请 rebase 后重新推送，CI 会重新运行。
 
 ### 发布新版本与在线升级
 
-1. 发布版本包时同步更新 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 中的版本号。
-2. 提交改动后创建并推送 `v*` 标签（例如 `git tag v0.3.0 && git push origin v0.3.0`）。
-3. GitHub Actions 的 `Release` 工作流会构建 Windows 安装包、签名并发布 Release，同时上传 `latest.json`。
+1. 合并到 `main` 且涉及应用代码（`src/**`、`src-tauri/**`、`package.json` 等）时，`Auto Release` 工作流会自动把 patch 版本号加 1，更新 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 和 `src-tauri/tauri.conf.json`，提交 `sync: 版本升至 <版本>` 并打 `v<版本>` 标签，随后调用 `Release` 工作流构建并发布。
+2. 仅文档或工作流改动不会触发自动发版；提交信息以 `sync: 版本升至` 开头或包含 `[skip release]` 时也会跳过。
+3. 也可以手动发布：按需更新上述版本号后提交并推送 `v*` 标签（例如 `git tag v0.3.0 && git push origin v0.3.0`），`Release` 工作流会构建 Windows 安装包、签名并发布 Release，同时上传 `latest.json`。
 4. 应用从 `https://github.com/clxzl/skill-manager/releases/latest/download/latest.json` 检查更新，安装包签名使用 `tauri.conf.json` 中的 `plugins.updater.pubkey` 校验。
 
 首次使用自动发布前，需要在 GitHub 仓库的 Secrets 中配置：
