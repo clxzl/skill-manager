@@ -1,0 +1,100 @@
+name: Auto Merge
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: auto-merge
+  cancel-in-progress: false
+
+jobs:
+  auto-merge:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Auto merge pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          set -euo pipefail
+
+          comment() {
+            gh pr comment "$pr" --repo "$REPO" --body "$1" >/dev/null || true
+          }
+
+          pr="${PR_NUMBER:-}"
+          if ! [[ "$pr" =~ ^[0-9]+$ ]]; then
+            pr=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" \
+              --jq '[.[] | select(.state == "open")][0].number // empty')
+          fi
+          if ! [[ "$pr" =~ ^[0-9]+$ ]]; then
+            echo "No open pull request found for $HEAD_SHA"
+            exit 0
+          fi
+
+          pr_json=""
+          mergeable="null"
+          for _ in 1 2 3 4 5 6; do
+            pr_json=$(gh api "repos/$REPO/pulls/$pr")
+            mergeable=$(printf '%s' "$pr_json" | jq -r '.mergeable')
+            if [[ "$mergeable" != "null" ]]; then
+              break
+            fi
+            sleep 5
+          done
+
+          get() { printf '%s' "$pr_json" | jq -r "$1"; }
+
+          [[ "$(get .state)" == "open" ]] || exit 0
+          [[ "$(get .draft)" == "false" ]] || exit 0
+          [[ "$(get .base.ref)" == "main" ]] || exit 0
+          [[ "$(get .head.sha)" == "$HEAD_SHA" ]] || exit 0
+          if [[ "$(get '[.labels[].name] | index("hold") != null')" == "true" ]]; then
+            exit 0
+          fi
+
+          if [[ "$(get .mergeable_state)" == "dirty" || "$mergeable" == "false" ]]; then
+            comment "自动合并已跳过：PR 与 main 存在冲突，请 rebase 解决后推送，CI 会重新触发。"
+            exit 0
+          fi
+
+          files=$(gh api --paginate "repos/$REPO/pulls/$pr/files?per_page=100" | jq -r '.[].filename')
+          sensitive=""
+          while IFS= read -r file; do
+            case "$file" in
+              .github/*|market-template/.github/*|src-tauri/tauri.conf.json|src-tauri/tauri.updater.conf.json)
+                sensitive="$file"
+                break
+                ;;
+            esac
+          done <<< "$files"
+
+          if [[ -n "$sensitive" ]]; then
+            comment "自动合并已跳过：PR 修改了需要人工审核的敏感文件（$sensitive），请等待维护者手动合并。"
+            exit 0
+          fi
+
+          title=$(get .title)
+          subject="$title"
+          if [[ "$subject" != sync:* ]]; then
+            subject="sync: $subject"
+          fi
+
+          if ! gh pr merge "$pr" --repo "$REPO" --squash --subject "$subject" --match-head-commit "$HEAD_SHA"; then
+            comment "自动合并失败：可能与刚合入的改动冲突或分支保护要求未满足，请稍后重试或联系维护者。"
+            exit 1
+          fi
+
+          echo "Merged #$pr: $subject"
