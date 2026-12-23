@@ -174,6 +174,13 @@ pub fn save_gitee_secret(secret: &str) -> Result<(), AppError> {
     save_secret(GITEE_SECRET_KEY, trimmed)
 }
 
+/// 已登录的 Gitee OAuth 令牌（用于读取私有市场索引）
+pub(crate) fn gitee_access_token() -> Option<String> {
+    read_gitee_token()
+        .map(|token| token.access_token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
 pub fn stored_login(provider: &str) -> Option<String> {
     let login = match provider {
         "github" => read_github_token().map(|token| token.login),

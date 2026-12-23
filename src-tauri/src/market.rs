@@ -200,14 +200,151 @@ fn fetch_text(agent: &ureq::Agent, url: &str) -> Result<String, FetchError> {
     }
 }
 
-/// Gitee 公开仓库先走 raw 快速读取；私有或空仓库回退到 Git 浅克隆（复用系统凭据管理器）
+const GITEE_AUTH_HINT: &str =
+    "请先在「设置 › OAuth 登录」登录 Gitee，或在「同步」页连接 Gitee 仓库并保存访问令牌";
+
+fn valid_gitee_branch(branch: &str) -> bool {
+    !branch.is_empty()
+        && branch.len() <= 120
+        && !branch.contains("..")
+        && branch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+}
+
+fn fetch_text_with_token(
+    agent: &ureq::Agent,
+    url: &str,
+    token: &str,
+) -> Result<String, FetchError> {
+    let response = agent
+        .get(url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Accept", "application/json")
+        .set("User-Agent", "Skill-Manager")
+        .call();
+    match response {
+        Ok(resp) => {
+            let mut text = String::new();
+            resp.into_reader()
+                .take(MAX_INDEX_BYTES + 1)
+                .read_to_string(&mut text)
+                .map_err(|error| FetchError::Io(format!("读取市场索引失败：{error}")))?;
+            if text.len() as u64 > MAX_INDEX_BYTES {
+                return Err(FetchError::TooLarge);
+            }
+            Ok(text)
+        }
+        Err(ureq::Error::Status(code, _)) => Err(FetchError::Status(code)),
+        Err(ureq::Error::Transport(error)) => Err(FetchError::Transport(error.to_string())),
+    }
+}
+
+fn decode_gitee_content(value: &Value) -> Result<String, AppError> {
+    let content = value["content"]
+        .as_str()
+        .ok_or_else(|| AppError::Msg("Gitee 返回的市场索引缺少内容".into()))?;
+    let cleaned: String = content.chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(cleaned)
+        .map_err(|error| AppError::Msg(format!("Gitee 索引解码失败：{error}")))?;
+    if bytes.len() as u64 > MAX_INDEX_BYTES {
+        return Err(AppError::Msg("市场索引过大".into()));
+    }
+    String::from_utf8(bytes).map_err(|_| AppError::Msg("Gitee 索引不是有效的 UTF-8 文本".into()))
+}
+
+fn fetch_gitee_index_with_token(
+    agent: &ureq::Agent,
+    owner: &str,
+    name: &str,
+    token: &str,
+) -> Result<String, AppError> {
+    let base = format!("https://gitee.com/api/v5/repos/{owner}/{name}");
+    let info = match fetch_text_with_token(agent, &base, token) {
+        Ok(text) => text,
+        Err(FetchError::Status(code @ (401 | 403))) => {
+            return Err(AppError::Msg(format!(
+                "访问 Gitee 市场仓库失败（HTTP {code}）：Gitee 凭据无效或没有该仓库权限，请刷新 Gitee 令牌或重新登录后重试"
+            )));
+        }
+        Err(FetchError::Status(404)) => {
+            return Err(AppError::Msg(
+                "无法访问 Gitee 市场仓库：仓库不存在，或当前 Gitee 账号没有访问权限（HTTP 404）"
+                    .into(),
+            ));
+        }
+        Err(FetchError::Status(code)) => {
+            return Err(AppError::Msg(format!("读取 Gitee 仓库信息失败：HTTP {code}")));
+        }
+        Err(FetchError::Transport(error)) => {
+            return Err(AppError::Msg(format!("无法连接 Gitee：{error}")));
+        }
+        Err(FetchError::TooLarge) => return Err(AppError::Msg("市场索引过大".into())),
+        Err(FetchError::Io(error)) => return Err(AppError::Msg(error)),
+    };
+    let branch = serde_json::from_str::<Value>(&info)
+        .ok()
+        .and_then(|value| value["default_branch"].as_str().map(str::to_string))
+        .filter(|branch| valid_gitee_branch(branch))
+        .unwrap_or_else(|| INDEX_BRANCH.to_string());
+    let url = format!("{base}/contents/index.json?ref={branch}");
+    let body = match fetch_text_with_token(agent, &url, token) {
+        Ok(text) => text,
+        Err(FetchError::Status(404)) => {
+            return Err(AppError::Msg(
+                "市场仓库还没有 index.json，请先在「技能库」中发布技能，或按市场模板推送初始内容"
+                    .into(),
+            ));
+        }
+        Err(FetchError::Status(code @ (401 | 403))) => {
+            return Err(AppError::Msg(format!(
+                "读取 Gitee 市场索引失败（HTTP {code}）：当前 Gitee 账号没有该仓库权限，请刷新令牌或重新登录"
+            )));
+        }
+        Err(FetchError::Status(code)) => {
+            return Err(AppError::Msg(format!("读取 Gitee 市场索引失败：HTTP {code}")));
+        }
+        Err(FetchError::Transport(error)) => {
+            return Err(AppError::Msg(format!("无法连接 Gitee：{error}")));
+        }
+        Err(FetchError::TooLarge) => return Err(AppError::Msg("市场索引过大".into())),
+        Err(FetchError::Io(error)) => return Err(AppError::Msg(error)),
+    };
+    let value: Value = serde_json::from_str(&body)
+        .map_err(|error| AppError::Msg(format!("Gitee 返回的索引格式无效：{error}")))?;
+    decode_gitee_content(&value)
+}
+
+fn gitee_access_error(error: AppError) -> AppError {
+    let text = error.to_string();
+    if text.contains("could not read Username")
+        || text.contains("terminal prompts disabled")
+        || text.contains("Authentication failed")
+        || text.contains("403")
+        || text.contains("401")
+    {
+        AppError::Msg(format!(
+            "无法访问 Gitee 市场仓库：需要登录或没有访问权限。{GITEE_AUTH_HINT}"
+        ))
+    } else {
+        error
+    }
+}
+
+/// Gitee 公开仓库先走 raw 快速读取；受限仓库用已保存的 Gitee 令牌走 OpenAPI；其余情况回退到 Git 浅克隆
 fn fetch_gitee_index(repo: &str, owner: &str, name: &str) -> Result<String, AppError> {
     let agent = http_agent();
+    let mut denied = None;
     for branch in [INDEX_BRANCH, "master"] {
         let url = format!("https://gitee.com/{owner}/{name}/raw/{branch}/index.json");
         match fetch_text(&agent, &url) {
             Ok(text) => return Ok(text),
-            Err(FetchError::Status(403 | 404)) => {}
+            Err(FetchError::Status(404)) => {}
+            Err(FetchError::Status(code @ (401 | 403))) => {
+                denied = Some(code);
+                break;
+            }
             Err(FetchError::Status(code)) => {
                 return Err(AppError::Msg(format!("读取 Gitee 市场索引失败：HTTP {code}")));
             }
@@ -218,7 +355,31 @@ fn fetch_gitee_index(repo: &str, owner: &str, name: &str) -> Result<String, AppE
             Err(FetchError::Io(error)) => return Err(AppError::Msg(error)),
         }
     }
-    let clone = upstream::clone_shallow(repo)?;
+    let mut tokens = Vec::new();
+    if let Some(token) = sync::gitee_token() {
+        tokens.push(token);
+    }
+    if let Some(token) = crate::oauth::gitee_access_token()
+        && !tokens.contains(&token)
+    {
+        tokens.push(token);
+    }
+    let mut last_error = None;
+    for token in tokens {
+        match fetch_gitee_index_with_token(&agent, owner, name, &token) {
+            Ok(text) => return Ok(text),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if let Some(error) = last_error {
+        return Err(error);
+    }
+    if let Some(code) = denied {
+        return Err(AppError::Msg(format!(
+            "无法访问 Gitee 市场仓库（HTTP {code}）：仓库可能需要登录或没有访问权限。{GITEE_AUTH_HINT}"
+        )));
+    }
+    let clone = upstream::clone_shallow(repo).map_err(gitee_access_error)?;
     let result = (|| {
         let path = clone.join("index.json");
         let meta = fs::metadata(&path).map_err(|_| {
@@ -285,7 +446,13 @@ fn install_from(root: &Path, repo: &str, skill: &str) -> Result<(), AppError> {
         return Err(AppError::Msg(format!("中央库已有同名技能：{skill}")));
     }
     upstream::validate_repo(repo)?;
-    let clone = upstream::clone_shallow(repo)?;
+    let clone = upstream::clone_shallow(repo).map_err(|error| {
+        if repo.starts_with(GITEE_HOST) {
+            gitee_access_error(error)
+        } else {
+            error
+        }
+    })?;
     let staging = upstream::staging_dir(root);
     let result = (|| -> Result<(), AppError> {
         let subdir = format!("skills/{skill}");
@@ -1040,7 +1207,7 @@ fn publish_gitee(
     payload: &[(String, Vec<u8>)],
     publisher: &Publisher,
 ) -> Result<PublishResult, AppError> {
-    let clone = upstream::clone_shallow(repo_url)?;
+    let clone = upstream::clone_shallow(repo_url).map_err(gitee_access_error)?;
     let result = (|| -> Result<PublishResult, AppError> {
         let dir = clone.join("skills").join(skill);
         let local_dir = root.join(skill);
@@ -1106,7 +1273,7 @@ fn withdraw_gitee(
     repo: &str,
     publisher: &Publisher,
 ) -> Result<PublishResult, AppError> {
-    let clone = upstream::clone_shallow(repo_url)?;
+    let clone = upstream::clone_shallow(repo_url).map_err(gitee_access_error)?;
     let result = (|| -> Result<PublishResult, AppError> {
         let dir = clone.join("skills").join(skill);
         let meta = fs::symlink_metadata(&dir)
@@ -1598,6 +1765,38 @@ mod tests {
         );
         assert!(normalize_repo("https://gitee.com/tkxxkj").is_err());
         assert!(normalize_repo("https://gitee.com/a/../b").is_err());
+    }
+
+    #[test]
+    fn decodes_gitee_index_content_and_checks_branches() {
+        let encoded = base64::engine::general_purpose::STANDARD
+            .encode(r#"{"skills":[{"name":"alpha"}]}"#);
+        let wrapped = format!("{}\n{}", &encoded[..4], &encoded[4..]);
+        let value = json!({ "content": wrapped, "encoding": "base64" });
+        let text = decode_gitee_content(&value).unwrap();
+        assert_eq!(parse_index(&text).unwrap().len(), 1);
+        assert!(decode_gitee_content(&json!({ "content": "!!!", "encoding": "base64" })).is_err());
+        assert!(decode_gitee_content(&json!({ "encoding": "base64" })).is_err());
+
+        assert!(valid_gitee_branch("main"));
+        assert!(valid_gitee_branch("release/v1.0"));
+        assert!(!valid_gitee_branch("../secret"));
+        assert!(!valid_gitee_branch("main?x=1"));
+        assert!(!valid_gitee_branch(""));
+    }
+
+    #[test]
+    fn gitee_clone_auth_errors_include_login_hint() {
+        let error = gitee_access_error(AppError::Msg(
+            "克隆仓库失败：fatal: could not read Username for 'https://gitee.com': terminal prompts disabled"
+                .into(),
+        ));
+        let text = error.to_string();
+        assert!(text.contains("OAuth 登录"));
+        assert!(text.contains("访问令牌"));
+
+        let other = gitee_access_error(AppError::Msg("克隆仓库失败：network timeout".into()));
+        assert_eq!(other.to_string(), "克隆仓库失败：network timeout");
     }
 
     #[test]

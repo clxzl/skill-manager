@@ -350,6 +350,13 @@ pub(crate) fn credential_fill(url: &str) -> Result<StoredCredential, AppError> {
     })
 }
 
+/// 从系统凭据管理器读取 gitee.com 的访问令牌，用于 Gitee API 读取私有市场索引
+pub(crate) fn gitee_token() -> Option<String> {
+    let credential = credential_fill("https://gitee.com").ok()?;
+    let token = credential.password.trim().to_string();
+    (!token.is_empty()).then_some(token)
+}
+
 /// 从系统凭据管理器读取 github.com 的访问令牌，用于市场发布 API
 pub(crate) fn github_token() -> Result<String, AppError> {
     let out = credential("fill", "https://github.com", "", None).map_err(|_| {
