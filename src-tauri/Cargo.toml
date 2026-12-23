@@ -1,6 +1,6 @@
 [package]
 name = "skill-manager"
-version = "0.3.7"
+version = "0.3.8"
 description = "Local skill manager for AI agents"
 authors = ["you"]
 edition = "2024"
