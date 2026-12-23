@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
@@ -309,12 +310,16 @@ fn attach_source(
 
 #[tauri::command(async)]
 fn market_catalog(state: State<AppState>) -> Result<market::MarketCatalog, AppError> {
-    market::catalog(&state.market_repo())
+    let repo = state.market_repo();
+    ensure_gitee_token_best_effort(&state, &repo);
+    market::catalog(&repo)
 }
 
 #[tauri::command(async)]
 fn market_account(state: State<AppState>) -> market::MarketAccount {
-    market::account(&state.market_repo())
+    let repo = state.market_repo();
+    ensure_gitee_token_best_effort(&state, &repo);
+    market::account(&repo)
 }
 
 #[tauri::command]
@@ -335,7 +340,9 @@ fn set_market_repo(repo: String, state: State<AppState>) -> Result<String, AppEr
 #[tauri::command(async)]
 fn market_install(skill: String, state: State<AppState>) -> Result<ScanResult, AppError> {
     let root = state.root();
-    market::install(&root, &state.market_repo(), &skill)?;
+    let repo = state.market_repo();
+    ensure_gitee_token_best_effort(&state, &repo);
+    market::install(&root, &repo, &skill)?;
     for agent in scan::agents(&state.home, &root) {
         let _ = scan::create_link(&root, &state.home, &skill, &agent.id);
     }
@@ -344,7 +351,9 @@ fn market_install(skill: String, state: State<AppState>) -> Result<ScanResult, A
 
 #[tauri::command(async)]
 fn market_publish(skill: String, state: State<AppState>) -> Result<market::PublishResult, AppError> {
-    market::publish(&state.root(), &skill, &state.market_repo())
+    let repo = state.market_repo();
+    ensure_gitee_token_required(&state, &repo)?;
+    market::publish(&state.root(), &skill, &repo)
 }
 
 #[tauri::command(async)]
@@ -352,12 +361,16 @@ fn market_withdraw(
     skill: String,
     state: State<AppState>,
 ) -> Result<market::PublishResult, AppError> {
-    market::withdraw(&state.root(), &skill, &state.market_repo())
+    let repo = state.market_repo();
+    ensure_gitee_token_required(&state, &repo)?;
+    market::withdraw(&state.root(), &skill, &repo)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn oauth_status(state: State<AppState>) -> oauth::OAuthStatus {
-    oauth::status(&state.config.lock().unwrap().oauth)
+    let config = oauth_config(&state);
+    let _ = oauth::ensure_gitee_token(&config);
+    oauth::status(&config)
 }
 
 #[tauri::command]
@@ -495,9 +508,15 @@ fn connect_remote(
     state: State<AppState>,
 ) -> Result<SyncStatus, AppError> {
     let root = state.root();
-    let credential = sync::connect(&root, remote.trim(), username.trim(), token.trim())?;
+    let remote = remote.trim().to_string();
+    let username = username.trim().to_string();
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        ensure_gitee_token_required(&state, &remote)?;
+    }
+    let credential = sync::connect(&root, &remote, &username, &token)?;
     state.edit_config(|config| {
-        config.remote_user = Some(username.trim().to_string()).filter(|value| !value.is_empty());
+        config.remote_user = Some(username.clone()).filter(|value| !value.is_empty());
         config.credential = credential;
         Ok(())
     })?;
@@ -507,6 +526,8 @@ fn connect_remote(
 #[tauri::command(async)]
 fn sync_now(state: State<AppState>) -> Result<SyncStatus, AppError> {
     let root = state.root();
+    let remote = sync::status(&root).remote.unwrap_or_default();
+    ensure_gitee_token_required(&state, &remote)?;
     let skills = scan::scan(&root, &state.home).skills.len();
     let status = sync::sync_now(&root, skills)?;
     Ok(decorate(status, &state.config.lock().unwrap()))
@@ -560,6 +581,28 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+fn gitee_https_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed == "https://gitee.com" || trimmed.starts_with("https://gitee.com/")
+}
+
+fn oauth_config(state: &AppState) -> oauth::OAuthConfig {
+    state.config.lock().unwrap().oauth.clone()
+}
+
+fn ensure_gitee_token_best_effort(state: &AppState, url: &str) {
+    if gitee_https_url(url) {
+        let _ = oauth::ensure_gitee_token(&oauth_config(state));
+    }
+}
+
+fn ensure_gitee_token_required(state: &AppState, url: &str) -> Result<(), AppError> {
+    if gitee_https_url(url) {
+        oauth::ensure_gitee_token(&oauth_config(state))?;
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -581,6 +624,23 @@ pub fn run() {
                 config_path,
                 config: Mutex::new(config),
                 archive_lock: Mutex::new(()),
+            });
+
+            // 后台定时检查 Gitee OAuth 令牌，快过期或已过期时自动刷新
+            let refresh_app = app.handle().clone();
+            std::thread::spawn(move || loop {
+                let config = refresh_app
+                    .state::<AppState>()
+                    .config
+                    .lock()
+                    .unwrap()
+                    .oauth
+                    .clone();
+                let wait = match oauth::ensure_gitee_token(&config) {
+                    Ok(_) => Duration::from_secs(60),
+                    Err(_) => Duration::from_secs(300),
+                };
+                std::thread::sleep(wait);
             });
 
             let open = MenuItem::with_id(app, "open", "打开主窗口", true, None::<&str>)?;
