@@ -11,6 +11,7 @@ export interface AgentInfo {
   name: string;
   abbr: string;
   dir: string;
+  projectLevel: boolean;
 }
 
 export interface SkillSource {
@@ -19,9 +20,40 @@ export interface SkillSource {
   commit: string;
 }
 
+export type SkillScope =
+  | { mode: "global" }
+  | { mode: "tags"; tags: string[] }
+  | { mode: "projects"; projects: string[] };
+
 export interface SkillOrganization {
   category: string;
   favorite: boolean;
+  scope: SkillScope;
+}
+
+export interface ProjectLink {
+  skill: string;
+  agent: string;
+  status: "link" | "missing" | "conflict";
+}
+
+export interface ProjectView {
+  id: string;
+  name: string;
+  path: string;
+  tags: string[];
+  agents: string[];
+  exists: boolean;
+  skills: string[];
+  links: ProjectLink[];
+}
+
+export interface ScopeResult {
+  scan: ScanResult;
+  created: number;
+  removed: number;
+  conflicts: string[];
+  warnings: string[];
 }
 
 export interface SkillInfo extends SkillOrganization {
@@ -90,6 +122,7 @@ export interface ScanResult {
   archived: SkillInfo[];
   orphans: OrphanLink[];
   strays: StraySkill[];
+  projects: ProjectView[];
 }
 
 export interface MarketSkill {
@@ -162,6 +195,23 @@ export interface SyncStatus {
 }
 
 export const scanLibrary = () => invoke<ScanResult>("scan_library");
+export const addProject = (
+  path: string,
+  name: string,
+  tags: string[],
+  agents: string[],
+) => invoke<ScopeResult>("add_project", { path, name, tags, agents });
+export const updateProject = (
+  id: string,
+  name: string,
+  tags: string[],
+  agents: string[],
+) => invoke<ScopeResult>("update_project", { id, name, tags, agents });
+export const removeProject = (id: string) => invoke<ScopeResult>("remove_project", { id });
+export const setSkillScope = (skills: string[], scope: SkillScope) =>
+  invoke<ScopeResult>("set_skill_scope", { skills, scope });
+export const reconcileLinks = () => invoke<ScopeResult>("reconcile_links");
+export const revealProject = (path: string) => invoke<void>("reveal_project", { path });
 export const organizeSkill = (library: string, skill: string, change: Partial<SkillOrganization>) =>
   invoke<SkillOrganization>("organize_skill", { library, skill, ...change });
 export const setCentralRoot = (path: string) =>

@@ -1,6 +1,7 @@
 mod market;
 mod oauth;
 mod scan;
+mod scope;
 mod sync;
 mod upstream;
 
@@ -48,6 +49,8 @@ struct Config {
     oauth: oauth::OAuthConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     libraries: BTreeMap<PathBuf, BTreeMap<String, scan::SkillOrganization>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    projects: Vec<scope::Project>,
 }
 
 fn decorate(mut status: SyncStatus, config: &Config) -> SyncStatus {
@@ -84,15 +87,52 @@ impl AppState {
     fn scan(&self, root: &Path) -> ScanResult {
         let mut result = scan::scan(root, &self.home);
         let key = fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
-        let config = self.config.lock().unwrap();
-        if let Some(entries) = config.libraries.get(&key) {
-            for skill in result.skills.iter_mut().chain(&mut result.archived) {
-                if let Some(value) = entries.get(&skill.name) {
-                    skill.organization = value.clone();
-                }
+        let (entries, projects) = {
+            let config = self.config.lock().unwrap();
+            let entries = config.libraries.get(&key).cloned().unwrap_or_default();
+            let projects = config.projects.clone();
+            (entries, projects)
+        };
+        for skill in result.skills.iter_mut().chain(&mut result.archived) {
+            if let Some(value) = entries.get(&skill.name) {
+                skill.organization = value.clone();
             }
         }
+        let scopes: BTreeMap<String, scope::SkillScope> = entries
+            .iter()
+            .map(|(name, org)| (name.clone(), org.scope.clone()))
+            .collect();
+        result.projects = scope::project_views(root, &self.home, &projects, &scopes);
         result
+    }
+
+    fn scopes_for(&self, root: &Path) -> BTreeMap<String, scope::SkillScope> {
+        let key = fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+        let config = self.config.lock().unwrap();
+        config
+            .libraries
+            .get(&key)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|(name, org)| (name.clone(), org.scope.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn projects(&self) -> Vec<scope::Project> {
+        self.config.lock().unwrap().projects.clone()
+    }
+
+    /// 按当前配置对齐项目/全局链接，然后返回最新扫描结果与报告
+    fn reconcile_result(&self) -> Result<scope::ScopeResult, AppError> {
+        let root = self.root();
+        let canonical = fs::canonicalize(&root)?;
+        let scopes = self.scopes_for(&canonical);
+        let projects = self.projects();
+        let report = scope::reconcile(&canonical, &self.home, &projects, &scopes);
+        Ok((self.scan(&root), report).into())
     }
 
     fn organize(
@@ -149,6 +189,7 @@ fn load_config(path: &Path, default_root: &Path) -> Config {
             market_repo: String::new(),
             oauth: oauth::OAuthConfig::default(),
             libraries: BTreeMap::new(),
+            projects: Vec::new(),
         })
 }
 
@@ -160,6 +201,163 @@ fn save_config(path: &Path, config: &Config) -> Result<(), AppError> {
     serde_json::to_writer_pretty(&mut tmp, config)?;
     tmp.persist(path).map_err(|error| error.error)?;
     Ok(())
+}
+
+#[tauri::command]
+fn add_project(
+    path: String,
+    name: String,
+    tags: Vec<String>,
+    agents: Vec<String>,
+    state: State<AppState>,
+) -> Result<scope::ScopeResult, AppError> {
+    let root = state.root();
+    let canonical = scope::validate_project_path(&root, &path)?;
+    let canonical_text = scope::clean_path(&canonical);
+    let project = scope::Project {
+        id: String::new(),
+        name: name.trim().to_owned(),
+        path: canonical_text.clone(),
+        tags: scope::normalize_project_tags(tags),
+        agents: scope::normalize_project_agents(agents),
+    };
+    state.edit_config(|config| {
+        if config
+            .projects
+            .iter()
+            .any(|item| fs::canonicalize(&item.path).ok().as_deref() == Some(canonical.as_path()))
+        {
+            return Err(AppError::Msg("该项目已添加".into()));
+        }
+        let mut project = project.clone();
+        if project.name.is_empty() {
+            project.name = canonical
+                .file_name()
+                .map(|part| part.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "未命名项目".into());
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut id = format!("p{nanos:x}");
+        let mut seq = 0usize;
+        while config.projects.iter().any(|item| item.id == id) {
+            seq += 1;
+            id = format!("p{nanos:x}-{seq}");
+        }
+        project.id = id;
+        config.projects.push(project);
+        Ok(())
+    })?;
+    state.reconcile_result()
+}
+
+#[tauri::command]
+fn update_project(
+    id: String,
+    name: String,
+    tags: Vec<String>,
+    agents: Vec<String>,
+    state: State<AppState>,
+) -> Result<scope::ScopeResult, AppError> {
+    let tags = scope::normalize_project_tags(tags);
+    let agents = scope::normalize_project_agents(agents);
+    let name = name.trim().to_owned();
+    state.edit_config(|config| {
+        let project = config
+            .projects
+            .iter_mut()
+            .find(|item| item.id == id)
+            .ok_or_else(|| AppError::Msg("项目不存在，请刷新".into()))?;
+        if !name.is_empty() {
+            project.name = name.clone();
+        }
+        project.tags = tags.clone();
+        project.agents = agents.clone();
+        Ok(())
+    })?;
+    state.reconcile_result()
+}
+
+#[tauri::command]
+fn remove_project(id: String, state: State<AppState>) -> Result<scope::ScopeResult, AppError> {
+    let root = state.root();
+    let removed = state.edit_config(|config| {
+        let index = config
+            .projects
+            .iter()
+            .position(|item| item.id == id)
+            .ok_or_else(|| AppError::Msg("项目不存在，请刷新".into()))?;
+        Ok(config.projects.remove(index))
+    })?;
+    scope::unlink_project(&root, &removed);
+    state.reconcile_result()
+}
+
+#[tauri::command]
+fn set_skill_scope(
+    skills: Vec<String>,
+    scope: scope::SkillScope,
+    state: State<AppState>,
+) -> Result<scope::ScopeResult, AppError> {
+    if skills.is_empty() {
+        return Err(AppError::Msg("请选择至少一个技能".into()));
+    }
+    let scope = scope.normalized();
+    match &scope {
+        scope::SkillScope::Tags { tags } if tags.is_empty() => {
+            return Err(AppError::Msg("请至少选择一个项目类型标签".into()));
+        }
+        scope::SkillScope::Projects { projects } if projects.is_empty() => {
+            return Err(AppError::Msg("请至少选择一个项目".into()));
+        }
+        _ => {}
+    }
+    let library = state.root();
+    let root = fs::canonicalize(&library)?;
+    state.edit_config(|config| {
+        let current = fs::canonicalize(&config.central_root).unwrap_or_default();
+        if current != root {
+            return Err(AppError::Msg("中央库已切换，请刷新".into()));
+        }
+        for skill in &skills {
+            scan::skill_entry(&root, skill)?;
+        }
+        if let scope::SkillScope::Projects { projects } = &scope {
+            for id in projects {
+                if !config.projects.iter().any(|project| &project.id == id) {
+                    return Err(AppError::Msg("指定的项目已不存在，请刷新".into()));
+                }
+            }
+        }
+        let entries = config.libraries.entry(root.clone()).or_default();
+        for skill in &skills {
+            let value = entries.entry(skill.clone()).or_default();
+            value.scope = scope.clone();
+            if *value == scan::SkillOrganization::default() {
+                entries.remove(skill);
+            }
+        }
+        Ok(())
+    })?;
+    state.reconcile_result()
+}
+
+#[tauri::command]
+fn reconcile_links(state: State<AppState>) -> Result<scope::ScopeResult, AppError> {
+    state.reconcile_result()
+}
+
+#[tauri::command]
+fn reveal_project(path: String) -> Result<(), AppError> {
+    let dir = PathBuf::from(path.trim());
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Err(AppError::Msg("项目目录不存在".into()));
+    }
+    let canonical = fs::canonicalize(&dir)?;
+    tauri_plugin_opener::reveal_item_in_dir(scope::clean_path(&canonical))
+        .map_err(|e| AppError::Msg(format!("打开目录失败：{e}")))
 }
 
 #[tauri::command]
@@ -191,6 +389,21 @@ fn organize_skill(
     state.organize(&library, &skill, category, favorite)
 }
 
+fn ensure_global_scope(state: &AppState, root: &Path, skill: &str) -> Result<(), AppError> {
+    let scope = state
+        .scopes_for(root)
+        .get(skill)
+        .cloned()
+        .unwrap_or_default();
+    if scope.is_global() {
+        Ok(())
+    } else {
+        Err(AppError::Msg(
+            "该项目级技能由项目范围管理链接，不能直接链接到全局 Agent".into(),
+        ))
+    }
+}
+
 #[tauri::command]
 fn create_link(
     skill: String,
@@ -198,6 +411,7 @@ fn create_link(
     state: State<AppState>,
 ) -> Result<ScanResult, AppError> {
     let root = state.root();
+    ensure_global_scope(&state, &root, &skill)?;
     scan::create_link(&root, &state.home, &skill, &agent)?;
     Ok(state.scan(&root))
 }
@@ -220,6 +434,7 @@ fn replace_with_link(
     state: State<AppState>,
 ) -> Result<ScanResult, AppError> {
     let root = state.root();
+    ensure_global_scope(&state, &root, &skill)?;
     scan::replace_with_link(&root, &state.home, &skill, &agent)?;
     Ok(state.scan(&root))
 }
@@ -227,6 +442,7 @@ fn replace_with_link(
 #[tauri::command]
 fn merge_copies(skill: String, state: State<AppState>) -> Result<ScanResult, AppError> {
     let root = state.root();
+    ensure_global_scope(&state, &root, &skill)?;
     scan::merge_copies(&root, &state.home, &skill)?;
     Ok(state.scan(&root))
 }
@@ -260,12 +476,19 @@ fn archive_skill(
 ) -> Result<ScanResult, AppError> {
     let _guard = state.archive_lock.lock().unwrap();
     let root = state.root();
+    let projects = state.projects();
+    let target = fs::canonicalize(&root)
+        .ok()
+        .and_then(|canonical| fs::canonicalize(canonical.join(&skill)).ok());
     scan::archive_skill(
         &root,
         &state.home,
         &skill,
         copy_agents.as_deref().unwrap_or_default(),
     )?;
+    if let Some(target) = target {
+        let _ = scope::unlink_skill_from_projects(&projects, &skill, &target);
+    }
     Ok(state.scan(&root))
 }
 
@@ -681,6 +904,12 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             scan_library,
+            add_project,
+            update_project,
+            remove_project,
+            set_skill_scope,
+            reconcile_links,
+            reveal_project,
             organize_skill,
             set_central_root,
             create_link,

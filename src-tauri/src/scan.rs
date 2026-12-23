@@ -26,6 +26,7 @@ pub struct AgentInfo {
     pub name: String,
     pub abbr: String,
     pub dir: String,
+    pub project_level: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -48,6 +49,7 @@ pub struct SkillInfo {
 pub struct SkillOrganization {
     pub category: String,
     pub favorite: bool,
+    pub scope: crate::scope::SkillScope,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,26 +79,43 @@ pub struct ScanResult {
     pub archived: Vec<SkillInfo>,
     pub orphans: Vec<OrphanLink>,
     pub strays: Vec<StraySkill>,
+    pub projects: Vec<crate::scope::ProjectView>,
+}
+
+/// 支持在项目根目录下按 `.<agent>/skills` 读取技能目录的 Agent
+pub(crate) const CATALOG: [(&str, &str, &str, &str, bool); 11] = [
+    ("claude", "Claude Code", "CC", ".claude", true),
+    ("codex", "Codex", "X", ".codex", true),
+    ("qoder", "Qoder", "Q", ".qoder", true),
+    ("qoder-cn", "Qoder CN", "QC", ".qoder-cn", true),
+    ("cursor", "Cursor", "C", ".cursor", true),
+    ("zcode", "Zcode", "Z", ".zcode", false),
+    ("deepseek", "DeepSeek Harness", "DS", ".dsh", false),
+    ("workbuddy", "Workbuddy", "WB", ".workbuddy", false),
+    ("workbuddy-ai", "Workbuddy AI", "WA", ".workbuddy-ai", false),
+    ("trae", "Trae", "T", ".trae", true),
+    ("trae-cn", "Trae CN", "TC", ".trae-cn", true),
+];
+
+pub(crate) fn agent_base(id: &str) -> Option<&'static str> {
+    CATALOG
+        .iter()
+        .find(|(agent, ..)| *agent == id)
+        .map(|(_, _, _, base, _)| *base)
+}
+
+pub(crate) fn agent_project_level(id: &str) -> bool {
+    CATALOG
+        .iter()
+        .find(|(agent, ..)| *agent == id)
+        .is_some_and(|(_, _, _, _, supported)| *supported)
 }
 
 pub fn agents(home: &Path, root: &Path) -> Vec<AgentInfo> {
-    const CATALOG: [(&str, &str, &str, &str); 11] = [
-        ("claude", "Claude Code", "CC", ".claude"),
-        ("codex", "Codex", "X", ".codex"),
-        ("qoder", "Qoder", "Q", ".qoder"),
-        ("qoder-cn", "Qoder CN", "QC", ".qoder-cn"),
-        ("cursor", "Cursor", "C", ".cursor"),
-        ("zcode", "Zcode", "Z", ".zcode"),
-        ("deepseek", "DeepSeek Harness", "DS", ".dsh"),
-        ("workbuddy", "Workbuddy", "WB", ".workbuddy"),
-        ("workbuddy-ai", "Workbuddy AI", "WA", ".workbuddy-ai"),
-        ("trae", "Trae", "T", ".trae"),
-        ("trae-cn", "Trae CN", "TC", ".trae-cn"),
-    ];
     let central = fs::canonicalize(root).ok();
     CATALOG
         .iter()
-        .filter_map(|(id, name, abbr, base)| {
+        .filter_map(|(id, name, abbr, base, project_level)| {
             let base = home.join(base);
             if !base.is_dir() {
                 return None;
@@ -111,6 +130,7 @@ pub fn agents(home: &Path, root: &Path) -> Vec<AgentInfo> {
                 name: name.to_string(),
                 abbr: abbr.to_string(),
                 dir: dir.to_string_lossy().into_owned(),
+                project_level: *project_level,
             })
         })
         .collect()
@@ -199,6 +219,7 @@ pub fn scan(root: &Path, home: &Path) -> ScanResult {
         archived: scan_entries(&archive, true),
         orphans,
         strays,
+        projects: Vec::new(),
     }
 }
 
@@ -360,7 +381,7 @@ fn dir_stats(dir: &Path) -> (u64, u64, i64) {
     (files, size, modified)
 }
 
-fn central_index(root: &Path) -> HashMap<String, PathBuf> {
+pub(crate) fn central_index(root: &Path) -> HashMap<String, PathBuf> {
     let Ok(entries) = fs::read_dir(root) else {
         return HashMap::new();
     };
@@ -412,7 +433,7 @@ pub(crate) fn skill_entry(base: &Path, name: &str) -> Result<PathBuf, AppError> 
     Ok(entry)
 }
 
-fn is_directory_link(kind: fs::FileType) -> bool {
+pub(crate) fn is_directory_link(kind: fs::FileType) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileTypeExt;
@@ -609,7 +630,7 @@ fn find_agent(root: &Path, home: &Path, id: &str) -> Result<AgentInfo, AppError>
         .ok_or_else(|| AppError::Msg(format!("未知 Agent：{id}")))
 }
 
-fn make_link(target: &Path, link: &Path) -> Result<(), AppError> {
+pub(crate) fn make_link(target: &Path, link: &Path) -> Result<(), AppError> {
     #[cfg(windows)]
     {
         junction::create(target, link)

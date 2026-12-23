@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
+  addProject,
   addSkill,
   addSkillRepo,
   archiveSkill,
@@ -19,6 +20,9 @@ import {
   marketPublish,
   mergeCopies,
   organizeSkill,
+  reconcileLinks,
+  removeProject,
+  setSkillScope,
   removeLink,
   removeOrphans,
   replaceWithLink,
@@ -33,9 +37,14 @@ import {
   syncStatus,
   updateSkill,
   type AppUpdateHandle,
+  revealProject,
+  updateProject,
+  type ProjectView,
   type ScanResult,
+  type ScopeResult,
   type SkillInfo,
   type SkillOrganization,
+  type SkillScope,
   type SkillUpdate,
   type SyncStatus,
 } from "./api";
@@ -48,6 +57,7 @@ import {
   Detail,
   Library,
   MarketView,
+  Projects,
   clearMarketCache,
   Settings,
   SyncView,
@@ -55,9 +65,10 @@ import {
   UpdateNotes,
   type AppUpdateState,
 } from "./views";
+import { ProjectDialog, ScopeDialog } from "./project-ui";
 import "./styles.css";
 
-type View = "library" | "market" | "targets" | "archive" | "sync" | "settings";
+type View = "library" | "projects" | "market" | "targets" | "archive" | "sync" | "settings";
 
 interface SheetState {
   title: string;
@@ -74,6 +85,7 @@ interface SheetState {
 
 const NAV: { id: View; label: string; icon: IconName; tint: string }[] = [
   { id: "library", label: "技能库", icon: "stack", tint: "blue" },
+  { id: "projects", label: "项目", icon: "folder", tint: "blue" },
   { id: "market", label: "技能市场", icon: "store", tint: "orange" },
   { id: "targets", label: "目标 Agent", icon: "branch", tint: "purple" },
   { id: "archive", label: "归档", icon: "archive", tint: "gray" },
@@ -94,7 +106,20 @@ export default function App() {
   const [sheet, setSheet] = useState<SheetState | null>(null);
   const [sheetInput, setSheetInput] = useState("");
   const [copyAgents, setCopyAgents] = useState<string[]>([]);
-  const [libraryFilters, setLibraryFilters] = useState({ query: "", category: "*", favorites: false });
+  const [libraryFilters, setLibraryFilters] = useState<{
+    query: string;
+    category: string;
+    favorites: boolean;
+    scope: "all" | "global" | "project";
+  }>({ query: "", category: "*", favorites: false, scope: "all" });
+  const [scopeEditor, setScopeEditor] = useState<{
+    skills: string[];
+    initial: SkillScope;
+  } | null>(null);
+  const [projectEditor, setProjectEditor] = useState<{
+    project?: ProjectView;
+    path?: string;
+  } | null>(null);
   const [theme, setTheme] = useState<Theme>(getTheme);
   const [autoSync, setAutoSyncState] = useState<AutoSyncSetting>(getAutoSync);
   const [tidying, setTidying] = useState(false);
@@ -345,6 +370,67 @@ export default function App() {
     },
     [showToast],
   );
+
+  const applyScopeResult = useCallback(
+    async (action: () => Promise<ScopeResult>, done: string) => {
+      showToast("处理中…");
+      try {
+        const result = await action();
+        setData(result.scan);
+        setLoadError(null);
+        const summary = [
+          result.created > 0 ? `新建 ${result.created} 个链接` : "",
+          result.removed > 0 ? `移除 ${result.removed} 个链接` : "",
+        ]
+          .filter(Boolean)
+          .join("，");
+        const notice =
+          result.conflicts.length > 0
+            ? `；${result.conflicts.length} 个同名冲突（${result.conflicts[0]}）`
+            : result.warnings.length > 0
+              ? `；${result.warnings[0]}`
+              : "";
+        showToast(`${done}${summary ? `：${summary}` : ""}${notice}`);
+        return result;
+      } catch (error) {
+        showToast(String(error));
+        return null;
+      }
+    },
+    [showToast],
+  );
+
+  const editScope = useCallback((skills: string[], initial: SkillScope) => {
+    setScopeEditor({ skills, initial });
+  }, []);
+
+  const addProjectFromFolder = async () => {
+    const picked = await open({
+      directory: true,
+      multiple: false,
+      title: "选择项目文件夹",
+    });
+    if (typeof picked === "string") {
+      setProjectEditor({ path: picked });
+    }
+  };
+
+  const saveProject = async (value: { name: string; tags: string[]; agents: string[] }) => {
+    const editor = projectEditor;
+    setProjectEditor(null);
+    if (!editor) return;
+    if (editor.project) {
+      await applyScopeResult(
+        () => updateProject(editor.project!.id, value.name, value.tags, value.agents),
+        "项目已更新",
+      );
+    } else {
+      await applyScopeResult(
+        () => addProject(editor.path ?? "", value.name, value.tags, value.agents),
+        "项目已添加",
+      );
+    }
+  };
 
   const openAgent = async (agent: string) => {
     try {
@@ -839,6 +925,7 @@ export default function App() {
           onUpdate={() => updateNow(current.name)}
           onAttachSource={() => attachSourceNow(current.name)}
           onPublish={() => publishToMarket(current.name)}
+          onEditScope={editScope}
         />
       ) : (
         <Library
@@ -862,6 +949,34 @@ export default function App() {
           checking={checking}
           onCheckUpdates={() => void checkAllUpdates()}
           onUpdate={updateNow}
+          onEditScope={editScope}
+        />
+      );
+    }
+    if (view === "projects") {
+      return (
+        <Projects
+          data={data}
+          onAdd={() => void addProjectFromFolder()}
+          onEdit={(project) => setProjectEditor({ project })}
+          onRemove={(project) => {
+            setSheet({
+              title: `移除项目 ${project.name}？`,
+              desc: "项目目录中由本应用创建的所有技能链接会被移除，中央库中的技能内容不受影响。",
+              confirmLabel: "移除项目",
+              onConfirm: () =>
+                applyScopeResult(() => removeProject(project.id), "已移除项目"),
+            });
+          }}
+          onReconcile={() => void applyScopeResult(reconcileLinks, "已对齐项目链接")}
+          onReveal={(project) => {
+            revealProject(project.path).catch((error) => showToast(String(error)));
+          }}
+          onOpenSkill={(name) => {
+            setView("library");
+            setDetail(name);
+          }}
+          onOpenLibrary={() => setView("library")}
         />
       );
     }
@@ -1153,6 +1268,47 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+      {scopeEditor && data && (
+        <ScopeDialog
+          skillNames={scopeEditor.skills}
+          initial={scopeEditor.initial}
+          allTags={[
+            ...new Set([
+              ...data.projects.flatMap((project) => project.tags),
+              ...data.skills.flatMap((skill) =>
+                skill.scope.mode === "tags" ? skill.scope.tags : [],
+              ),
+            ]),
+          ].sort()}
+          projects={data.projects}
+          onCancel={() => setScopeEditor(null)}
+          onSave={(scope) => {
+            const skills = scopeEditor.skills;
+            setScopeEditor(null);
+            void applyScopeResult(
+              () => setSkillScope(skills, scope),
+              "已更新适用范围",
+            );
+          }}
+        />
+      )}
+      {projectEditor && data && (
+        <ProjectDialog
+          project={projectEditor.project}
+          path={projectEditor.path}
+          agents={data.agents}
+          allTags={[
+            ...new Set([
+              ...data.projects.flatMap((project) => project.tags),
+              ...data.skills.flatMap((skill) =>
+                skill.scope.mode === "tags" ? skill.scope.tags : [],
+              ),
+            ]),
+          ].sort()}
+          onCancel={() => setProjectEditor(null)}
+          onSave={(value) => void saveProject(value)}
+        />
       )}
       <div className={toast ? "toast show" : "toast"}>{toast}</div>
     </div>

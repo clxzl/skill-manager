@@ -31,11 +31,13 @@ import {
   type MarketSkill,
   type OAuthDeviceStart,
   type OAuthStatus,
+  type ProjectView,
   type ScanResult,
   type SkillDirListing,
   type SkillEntry,
   type SkillFileContent,
   type SkillInfo,
+  type SkillScope,
   type SkillUpdate,
   type Status,
   type SyncStatus,
@@ -167,6 +169,33 @@ interface LibraryFilters {
   query: string;
   category: string;
   favorites: boolean;
+  scope: "all" | "global" | "project";
+}
+
+export function scopeLabel(scope: SkillScope, projects: ProjectView[] = []): string {
+  if (scope.mode === "global") return "全局";
+  if (scope.mode === "tags") {
+    if (scope.tags.length === 0) return "项目级";
+    return scope.tags.length === 1
+      ? `类型 · ${scope.tags[0]}`
+      : `类型 · ${scope.tags[0]} 等 ${scope.tags.length} 个`;
+  }
+  const names = scope.projects
+    .map((id) => projects.find((project) => project.id === id)?.name)
+    .filter((name): name is string => !!name);
+  if (names.length === 0) return scope.projects.length > 0 ? "项目 · 已移除" : "项目 · 未指定";
+  return names.length === 1
+    ? `项目 · ${names[0]}`
+    : `项目 · ${names[0]} 等 ${names.length} 个`;
+}
+
+function fullScopeLabel(scope: SkillScope, projects: ProjectView[] = []): string {
+  if (scope.mode === "global") return "全局";
+  if (scope.mode === "tags") return `项目类型：${scope.tags.join("、")}`;
+  const names = scope.projects
+    .map((id) => projects.find((project) => project.id === id)?.name ?? id)
+    .join("、");
+  return `指定项目：${names}`;
 }
 
 interface OrganizationActions {
@@ -193,6 +222,7 @@ export function Library({
   checking,
   onCheckUpdates,
   onUpdate,
+  onEditScope,
 }: OrganizationActions & {
   data: ScanResult;
   filters: LibraryFilters;
@@ -210,10 +240,15 @@ export function Library({
   checking: boolean;
   onCheckUpdates: () => void;
   onUpdate: (name: string) => void;
+  onEditScope: (skills: string[], initial: SkillScope) => void;
 }) {
   const [refreshing, setRefreshing] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
+  const [selecting, setSelecting] = useState(false);
+  const [selected, setSelected] = useState<string[]>([]);
   const menuRef = useRef<HTMLDivElement>(null);
+  const scopeMenuRef = useRef<HTMLDivElement>(null);
   const totals = countByStatus(data);
   const copiesBySkill = data.skills
     .filter((skill) => Object.values(skill.agents).includes("copy"))
@@ -227,13 +262,24 @@ export function Library({
     ...categories.map(name => ({ value: "category:" + name, label: name })),
   ];
   const categoryLabel = categoryOptions.find(option => option.value === categoryFilter)?.label ?? "全部分类";
+  const scopeOptions: { value: LibraryFilters["scope"]; label: string }[] = [
+    { value: "all", label: "全部范围" },
+    { value: "global", label: "全局技能" },
+    { value: "project", label: "项目级技能" },
+  ];
+  const scopeLabelText =
+    scopeOptions.find(option => option.value === filters.scope)?.label ?? "全部范围";
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!menuOpen && !scopeMenuOpen) return;
     const onDown = (event: MouseEvent) => {
       if (!menuRef.current?.contains(event.target as Node)) setMenuOpen(false);
+      if (!scopeMenuRef.current?.contains(event.target as Node)) setScopeMenuOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMenuOpen(false);
+      if (event.key === "Escape") {
+        setMenuOpen(false);
+        setScopeMenuOpen(false);
+      }
     };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
@@ -241,12 +287,22 @@ export function Library({
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [menuOpen]);
+  }, [menuOpen, scopeMenuOpen]);
   const filtered = data.skills.filter((skill) =>
     matchesSearch(filters.query, [skill.name, skill.description, skill.category, skill.source?.repo])
     && (!filters.favorites || skill.favorite)
+    && (filters.scope === "all"
+      || (filters.scope === "global" ? skill.scope.mode === "global" : skill.scope.mode !== "global"))
     && (categoryFilter === "*" || categoryFilter === (skill.category ? "category:" + skill.category : "")),
   );
+  const selectable = filtered.map((skill) => skill.name);
+  const selectedVisible = selected.filter((name) => selectable.includes(name));
+  const toggleSelected = (name: string) =>
+    setSelected((prev) => (prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name]));
+  const toggleSelecting = () => {
+    setSelecting((prev) => !prev);
+    setSelected([]);
+  };
 
   return (
     <div className="page">
@@ -364,6 +420,38 @@ export function Library({
                 </div>
               )}
             </div>
+            <div className="filter-menu" ref={scopeMenuRef}>
+              <button
+                type="button"
+                className="filter-trigger"
+                aria-haspopup="listbox"
+                aria-expanded={scopeMenuOpen}
+                onClick={() => setScopeMenuOpen(open => !open)}
+              >
+                <span className="label">{scopeLabelText}</span>
+                <Icon name="chevdown" />
+              </button>
+              {scopeMenuOpen && (
+                <div className="filter-pop" role="listbox" aria-label="筛选范围">
+                  {scopeOptions.map(option => (
+                    <button
+                      key={option.value}
+                      type="button"
+                      role="option"
+                      aria-selected={filters.scope === option.value}
+                      className={filters.scope === option.value ? "on" : undefined}
+                      onClick={() => {
+                        onFilters({ ...filters, scope: option.value });
+                        setScopeMenuOpen(false);
+                      }}
+                    >
+                      <span>{option.label}</span>
+                      {filters.scope === option.value && <Icon name="check" />}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
             <span className="count">{filtered.length} 个</span>
           </div>
           <span className="gh-tools">
@@ -377,6 +465,9 @@ export function Library({
             >
               <Icon name="sync" className={refreshing ? "spin" : undefined} />
               刷新
+            </button>
+            <button className="btn ghost" onClick={toggleSelecting}>
+              {selecting ? "退出批量" : "批量范围"}
             </button>
             <button className="btn ghost" disabled={tidying} onClick={onTidy}>
               一键整理
@@ -393,6 +484,36 @@ export function Library({
             </button>
           </span>
         </div>
+        {selecting && (
+          <div className="bulkbar">
+            <span>
+              已选 <b>{selectedVisible.length}</b> 个技能
+            </span>
+            <button
+              className="btn ghost"
+              onClick={() =>
+                setSelected(
+                  selectedVisible.length === selectable.length ? [] : [...selectable],
+                )
+              }
+            >
+              {selectedVisible.length === selectable.length ? "取消全选" : `全选当前（${selectable.length}）`}
+            </button>
+            <button
+              className="btn secondary"
+              disabled={selectedVisible.length === 0}
+              onClick={() => {
+                const initial = data.skills.find((item) => item.name === selectedVisible[0])?.scope ?? { mode: "global" as const };
+                onEditScope(selectedVisible, initial);
+              }}
+            >
+              设置范围…
+            </button>
+            <button className="btn ghost" onClick={toggleSelecting}>
+              完成
+            </button>
+          </div>
+        )}
         {filtered.length > 0 && (
           <div className="cards">
             {filtered.map((skill) => {
@@ -401,22 +522,57 @@ export function Library({
                 (agent) => skill.agents[agent.id] === "copy",
               ).length;
               const update = updates[skill.name];
+              const picked = selected.includes(skill.name);
+              const matchedProjects = data.projects.filter((project) =>
+                project.skills.includes(skill.name),
+              );
+              const projectEntries = matchedProjects.map((project) => ({
+                project,
+                links: project.links.filter((link) => link.skill === skill.name),
+              }));
+              const projectConflicts = projectEntries.reduce(
+                (sum, entry) =>
+                  sum + entry.links.filter((link) => link.status === "conflict").length,
+                0,
+              );
+              const projectPending = projectEntries.reduce(
+                (sum, entry) =>
+                  sum +
+                  entry.links.filter((link) => link.status === "missing").length +
+                  (entry.links.length === 0 ? 1 : 0),
+                0,
+              );
+              const linkedProjectCount = projectEntries.filter((entry) =>
+                entry.links.some((link) => link.status === "link"),
+              ).length;
               return (
                 <div
-                  className="card"
+                  className={`card${selecting ? " selecting" : ""}`}
                   key={skill.name}
                   role="button"
                   tabIndex={0}
-                  onClick={() => onOpen(skill.name)}
+                  aria-pressed={selecting ? picked : undefined}
+                  onClick={() => (selecting ? toggleSelected(skill.name) : onOpen(skill.name))}
                   onKeyDown={(event) => {
                     if (event.target !== event.currentTarget) return;
                     if (event.key === "Enter" || event.key === " ") {
                       event.preventDefault();
-                      onOpen(skill.name);
+                      if (selecting) toggleSelected(skill.name);
+                      else onOpen(skill.name);
                     }
                   }}
                 >
                   <div className="card-head">
+                    {selecting && (
+                      <input
+                        className="pick"
+                        type="checkbox"
+                        checked={picked}
+                        aria-label={`选择 ${skill.name}`}
+                        onClick={(event) => event.stopPropagation()}
+                        onChange={() => toggleSelected(skill.name)}
+                      />
+                    )}
                     <SkillIcon skill={skill} index={data.skills.indexOf(skill)} />
                     <span className="nm">
                       <b>{skill.name}</b>
@@ -490,14 +646,52 @@ export function Library({
                       )}
                       {copies > 0 && <span className="copy-pill">{copies} 个副本</span>}
                       {Object.values(skill.agents).includes("source") && <span className="none">源目录</span>}
-                      {Object.values(skill.agents).every(status => status === "none") && <span className="none">未安装</span>}
+                      {skill.scope.mode === "global" &&
+                        Object.values(skill.agents).every(status => status === "none") && <span className="none">未安装</span>}
+                      {skill.scope.mode !== "global" && (
+                        matchedProjects.length === 0 ? (
+                          <span className="none">未匹配项目</span>
+                        ) : projectConflicts > 0 ? (
+                          <span className="pill copy" title={`有 ${projectConflicts} 处同名冲突，请到「项目」页处理`}>
+                            <Icon name="warn" />
+                            有冲突
+                          </span>
+                        ) : projectPending > 0 ? (
+                          <span className="pill copy" title="项目链接尚未对齐，可到「项目」页点击「对齐全部链接」">
+                            <Icon name="warn" />
+                            待对齐
+                          </span>
+                        ) : (
+                          <span
+                            className="proj-ok"
+                            title={`已链接到：${matchedProjects.map((project) => project.name).join("、")}`}
+                          >
+                            <Icon name="check" />
+                            已生效 · {linkedProjectCount} 个项目
+                          </span>
+                        )
+                      )}
                     </span>
-                    <button className="category-chip" data-set={skill.category ? "true" : "false"}
-                      title={`设置 ${skill.name} 的分类`}
-                      aria-label={`设置 ${skill.name} 的分类`}
-                      onClick={event => { event.stopPropagation(); onCategory(skill); }}>
-                      {skill.category || "设置分类"}
-                    </button>
+                    <span className="card-tags">
+                      <button
+                        className="scope-chip"
+                        data-mode={skill.scope.mode}
+                        title={`设置 ${skill.name} 的适用范围（当前：${fullScopeLabel(skill.scope, data.projects)}）`}
+                        aria-label={`设置 ${skill.name} 的适用范围：${fullScopeLabel(skill.scope, data.projects)}`}
+                        onClick={event => {
+                          event.stopPropagation();
+                          onEditScope([skill.name], skill.scope);
+                        }}
+                      >
+                        {scopeLabel(skill.scope, data.projects)}
+                      </button>
+                      <button className="category-chip" data-set={skill.category ? "true" : "false"}
+                        title={`设置 ${skill.name} 的分类`}
+                        aria-label={`设置 ${skill.name} 的分类`}
+                        onClick={event => { event.stopPropagation(); onCategory(skill); }}>
+                        {skill.category || "设置分类"}
+                      </button>
+                    </span>
                   </div>
                 </div>
               );
@@ -1269,6 +1463,7 @@ export function Detail({
   onUpdate,
   onAttachSource,
   onPublish,
+  onEditScope,
 }: OrganizationActions & {
   data: ScanResult;
   skill: SkillInfo;
@@ -1289,8 +1484,11 @@ export function Detail({
   onUpdate: () => void;
   onAttachSource: () => void;
   onPublish: () => void;
+  onEditScope: (skills: string[], initial: SkillScope) => void;
 }) {
   const index = data.skills.indexOf(skill);
+  const isGlobal = skill.scope.mode === "global";
+  const linkedProjects = data.projects.filter((project) => project.skills.includes(skill.name));
   const absolute = `${data.centralRoot}\\${skill.name}`;
   const unlinked = data.agents.filter(
     (agent) => (skill.agents[agent.id] ?? "none") === "none",
@@ -1347,22 +1545,34 @@ export function Detail({
           <section className="group">
             <div className="group-head">
               <span className="gh-title">
-                <b>安装位置</b>
-                <button
-                  className="btn ghost"
-                  onClick={() => onLinkAll(unlinked.map((agent) => agent.id))}
-                >
-                  全部链接{unlinked.length > 0 && `（${unlinked.length}）`}
-                </button>
-                <button
-                  className="btn ghost"
-                  onClick={() => onUnlinkAll(linked.map((agent) => agent.id))}
-                >
-                  全部取消链接{linked.length > 0 && `（${linked.length}）`}
-                </button>
+                <b>全局安装位置</b>
+                {isGlobal ? (
+                  <>
+                    <button
+                      className="btn ghost"
+                      onClick={() => onLinkAll(unlinked.map((agent) => agent.id))}
+                    >
+                      全部链接{unlinked.length > 0 && `（${unlinked.length}）`}
+                    </button>
+                    <button
+                      className="btn ghost"
+                      onClick={() => onUnlinkAll(linked.map((agent) => agent.id))}
+                    >
+                      全部取消链接{linked.length > 0 && `（${linked.length}）`}
+                    </button>
+                  </>
+                ) : (
+                  <span className="scope-inline-note">项目级技能，由项目链接管理</span>
+                )}
               </span>
               <span>{data.agents.length} 个 Agent</span>
             </div>
+            {!isGlobal && (
+              <div className="scope-note">
+                <Icon name="folder" />
+                <span>该技能不会出现在全局 Agent 目录中，只在下方匹配项目的对应目录里创建链接。</span>
+              </div>
+            )}
             {data.agents.map((agent) => {
               const status = skill.agents[agent.id] ?? "none";
               const meta = statusMeta[status];
@@ -1389,12 +1599,12 @@ export function Detail({
                       </button>
                     </>
                   )}
-                  {status === "copy" && (
+                  {status === "copy" && isGlobal && (
                     <button className="btn ghost" onClick={() => onReplace(agent.id)}>
                       替换为链接
                     </button>
                   )}
-                  {status === "none" && (
+                  {status === "none" && isGlobal && (
                     <button className="btn ghost" onClick={() => onCreateLink(agent.id)}>
                       创建链接
                     </button>
@@ -1403,6 +1613,61 @@ export function Detail({
               );
             })}
           </section>
+          {!isGlobal && (
+            <section className="group">
+              <div className="group-head">
+                <b>项目链接</b>
+                <span>{linkedProjects.length} 个项目</span>
+              </div>
+              {linkedProjects.length === 0 && (
+                <div className="scope-note">
+                  <Icon name="warn" />
+                  <span>当前没有匹配的项目，请到「项目」页登记项目并配置标签。</span>
+                </div>
+              )}
+              {linkedProjects.map((project) => {
+                const links = project.links.filter((link) => link.skill === skill.name);
+                return (
+                  <div className="proj-link-row" key={project.id}>
+                    <span className="a-t">
+                      <b>{project.name}</b>
+                      <code>
+                        {project.tags.length ? project.tags.join(" · ") : "无标签"} · {project.path}
+                      </code>
+                    </span>
+                    <span className="pill-set">
+                      {!project.exists && <span className="pill copy">目录不存在</span>}
+                      {links.length === 0 && project.exists && (
+                        <span className="pill none">没有可用 Agent</span>
+                      )}
+                      {links.map((link) => {
+                        const agentName =
+                          data.agents.find((agent) => agent.id === link.agent)?.name ??
+                          link.agent;
+                        const cls =
+                          link.status === "link"
+                            ? "link"
+                            : link.status === "conflict"
+                              ? "copy"
+                              : "none";
+                        const label =
+                          link.status === "link"
+                            ? "已链接"
+                            : link.status === "conflict"
+                              ? "同名冲突"
+                              : "未链接";
+                        return (
+                          <span className={`pill ${cls}`} key={link.agent}>
+                            {agentName} · {label}
+                          </span>
+                        );
+                      })}
+                    </span>
+                  </div>
+                );
+              })}
+            </section>
+          )}
         </div>
         <div className="colside">
           <section className="group">
@@ -1429,6 +1694,17 @@ export function Detail({
                   关联更新来源
                 </button>
               )}
+            </div>
+            <div className="irow">
+              <span className="k">适用范围</span>
+              <button
+                className="scope-chip"
+                data-mode={skill.scope.mode}
+                title={`设置 ${skill.name} 的适用范围（当前：${fullScopeLabel(skill.scope, data.projects)}）`}
+                onClick={() => onEditScope([skill.name], skill.scope)}
+              >
+                {scopeLabel(skill.scope, data.projects)}
+              </button>
             </div>
             <div className="irow">
               <span className="k">分类</span>
@@ -1966,6 +2242,544 @@ export function Targets({
       </section>
       <p className="sub" style={{ marginTop: 14, fontSize: 12 }}>
         孤立链接只存在于 Agent 目录，中央库没有对应技能。移除只删链接，不动中央库。
+      </p>
+      <div style={{ height: 26 }} />
+    </div>
+  );
+}
+
+type ProjectSkillState = {
+  kind: "ok" | "pending" | "conflict" | "noagent" | "missing";
+  cls: "link" | "copy" | "none";
+  label: string;
+  links: ProjectView["links"];
+};
+
+function projectAgentBase(agent: AgentInfo): string {
+  const parts = agent.dir.replace(/[\\/]+$/, "").split(/[\\/]/);
+  return parts.length >= 2 ? parts[parts.length - 2] : `.${agent.id}`;
+}
+
+function projectAgentDir(projectPath: string, agent: AgentInfo): string {
+  return `${projectPath.replace(/[\\/]+$/, "")}/${projectAgentBase(agent)}/skills`;
+}
+
+function projectSkillState(project: ProjectView, skillName: string): ProjectSkillState {
+  const links = project.links.filter((link) => link.skill === skillName);
+  if (!project.exists) {
+    return { kind: "missing", cls: "copy", label: "目录不存在", links };
+  }
+  if (links.length === 0) {
+    return { kind: "noagent", cls: "none", label: "没有可用 Agent", links };
+  }
+  if (links.some((link) => link.status === "conflict")) {
+    return { kind: "conflict", cls: "copy", label: "同名冲突", links };
+  }
+  if (links.some((link) => link.status === "missing")) {
+    return { kind: "pending", cls: "copy", label: "待对齐", links };
+  }
+  return { kind: "ok", cls: "link", label: "已生效", links };
+}
+
+function projectAgentsFor(data: ScanResult, project: ProjectView): AgentInfo[] {
+  return data.agents.filter(
+    (agent) =>
+      agent.projectLevel &&
+      (project.agents.length === 0 || project.agents.includes(agent.id)),
+  );
+}
+
+function linkStatusMeta(link: ProjectView["links"][number]) {
+  if (link.status === "link") return { cls: "link", label: "已链接" };
+  if (link.status === "conflict") return { cls: "copy", label: "同名冲突" };
+  return { cls: "none", label: "待对齐" };
+}
+
+function ProjectDetail({
+  data,
+  project,
+  onBack,
+  onEdit,
+  onRemove,
+  onReveal,
+  onReconcile,
+  onOpenSkill,
+  onOpenLibrary,
+}: {
+  data: ScanResult;
+  project: ProjectView;
+  onBack: () => void;
+  onEdit: () => void;
+  onRemove: () => void;
+  onReveal: () => void;
+  onReconcile: () => void;
+  onOpenSkill: (name: string) => void;
+  onOpenLibrary: () => void;
+}) {
+  const agents = projectAgentsFor(data, project);
+  const globalCount = data.skills.filter((skill) => skill.scope.mode === "global").length;
+  const entries = project.skills.flatMap((name) => {
+    const skill = data.skills.find((item) => item.name === name);
+    return skill ? [{ skill, state: projectSkillState(project, name) }] : [];
+  });
+  const conflictLinks = project.links.filter((link) => link.status === "conflict");
+  const explicitAgents = project.agents
+    .map((id) => data.agents.find((agent) => agent.id === id)?.name)
+    .filter((name): name is string => !!name);
+
+  return (
+    <div className="page">
+      <button className="back" onClick={onBack}>
+        <Icon name="back" />
+        项目
+      </button>
+      <div className="dhead">
+        <span className={`pdicon${project.exists ? "" : " missing"}`}>
+          <Icon name="folder" />
+        </span>
+        <div className="t">
+          <h1>{project.name}</h1>
+          <div className="pd-tags">
+            {project.tags.length === 0 ? (
+              <span className="tag-empty">未设置标签</span>
+            ) : (
+              project.tags.map((tag) => (
+                <span className="tag-pill" key={tag}>
+                  {tag}
+                </span>
+              ))
+            )}
+          </div>
+          <div className="meta">
+            {project.skills.length} 个项目级技能 · {agents.length} 个生效 Agent
+            {project.agents.length === 0 ? "（默认全部）" : ""}
+          </div>
+        </div>
+        <div className="acts">
+          <button className="btn secondary" onClick={onReconcile}>
+            <Icon name="sync" />
+            对齐链接
+          </button>
+          <button className="btn secondary" onClick={onEdit}>
+            <Icon name="gear" />
+            编辑项目
+          </button>
+          <button className="btn secondary" onClick={onRemove}>
+            <Icon name="archive" />
+            移除
+          </button>
+        </div>
+      </div>
+      <div className="pathrow">
+        <code>{project.path}</code>
+        <button className="btn ghost" onClick={onReveal}>
+          <Icon name="open" />
+          打开目录
+        </button>
+      </div>
+      {!project.exists && (
+        <div className="alert" style={{ marginTop: 12 }}>
+          <span className="alert-ic">
+            <Icon name="warn" />
+          </span>
+          <div className="alert-copy">
+            <b>项目目录不存在</b>
+            <p>可能已被移动或删除；请移除后重新添加，或把目录恢复到原路径再对齐链接。</p>
+          </div>
+        </div>
+      )}
+      {conflictLinks.length > 0 && (
+        <div className="alert" style={{ marginTop: 12 }}>
+          <span className="alert-ic">
+            <Icon name="warn" />
+          </span>
+          <div className="alert-copy">
+            <b>有 {conflictLinks.length} 处同名真实目录冲突</b>
+            <p>为避免覆盖，应用不会改动这些目录；请先在项目中处理同名目录后重新对齐。</p>
+          </div>
+        </div>
+      )}
+      <div className="cols" style={{ marginTop: 16 }}>
+        <div className="colmain">
+          <section className="group">
+            <div className="group-head">
+              <span className="gh-title">
+                <b>项目级技能</b>
+                <button className="btn ghost" onClick={onOpenLibrary}>
+                  去技能库设置范围
+                </button>
+              </span>
+              <span>{entries.length} 个</span>
+            </div>
+            {entries.length === 0 ? (
+              <div className="empty">
+                <Icon name="stack" />
+                <b>还没有匹配此项目的技能</b>
+                <p>到技能库把技能的适用范围设为这个项目的标签，或指定到此项目。</p>
+              </div>
+            ) : (
+              entries.map(({ skill, state }) => (
+                <div className="pds-row" key={skill.name}>
+                  <div className="pds-head">
+                    <SkillIcon skill={skill} index={data.skills.indexOf(skill)} />
+                    <span className="a-t">
+                      <b>{skill.name}</b>
+                      <em>
+                        {scopeLabel(skill.scope, data.projects)}
+                        {skill.category ? ` · ${skill.category}` : " · 未分类"}
+                      </em>
+                    </span>
+                    <span className={`pill ${state.cls}`}>{state.label}</span>
+                    <button className="btn ghost" onClick={() => onOpenSkill(skill.name)}>
+                      查看技能
+                    </button>
+                  </div>
+                  {skill.description && <p className="pds-desc">{skill.description}</p>}
+                  <div className="pds-links">
+                    {state.links.length === 0 ? (
+                      <span className="tag-empty">当前没有可用的项目级 Agent</span>
+                    ) : (
+                      state.links.map((link) => {
+                        const agentName =
+                          data.agents.find((agent) => agent.id === link.agent)?.name ??
+                          link.agent;
+                        const meta = linkStatusMeta(link);
+                        return (
+                          <span className={`pill ${meta.cls}`} key={link.agent}>
+                            {agentName} · {meta.label}
+                          </span>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+          </section>
+          <section className="group">
+            <div className="group-head">
+              <b>项目 Agent 目录</b>
+              <span>{agents.length} 个</span>
+            </div>
+            {agents.length === 0 ? (
+              <div className="empty">
+                <Icon name="branch" />
+                <b>没有可用的项目级 Agent</b>
+                <p>需要本机已安装 Claude Code、Cursor 等支持项目级技能目录的 Agent。</p>
+              </div>
+            ) : (
+              agents.map((agent) => {
+                const links = project.links.filter((link) => link.agent === agent.id);
+                const linked = links.filter((link) => link.status === "link").length;
+                const pending = links.filter((link) => link.status === "missing").length;
+                const conflicts = links.filter((link) => link.status === "conflict").length;
+                return (
+                  <div className="arow" key={agent.id}>
+                    <AgentAvatar agent={agent} className="avatar" />
+                    <span className="a-t">
+                      <b>{agent.name}</b>
+                      <code>{projectAgentDir(project.path, agent)}</code>
+                    </span>
+                    <span className="pill-set">
+                      {linked > 0 && <span className="pill link">{linked} 个已链接</span>}
+                      {pending > 0 && <span className="pill copy">{pending} 个待对齐</span>}
+                      {conflicts > 0 && <span className="pill copy">{conflicts} 个冲突</span>}
+                      {links.length === 0 && <span className="pill none">无项目级技能</span>}
+                    </span>
+                  </div>
+                );
+              })
+            )}
+          </section>
+        </div>
+        <div className="colside">
+          <section className="group">
+            <div className="group-head">
+              <b>项目信息</b>
+            </div>
+            <div className="irow">
+              <span className="k">项目名称</span>
+              <span className="v">{project.name}</span>
+            </div>
+            <div className="irow">
+              <span className="k">项目目录</span>
+              <span className="v">
+                <code>{project.path}</code>
+              </span>
+            </div>
+            <div className="irow">
+              <span className="k">项目类型</span>
+              <span className="v">
+                {project.tags.length === 0 ? (
+                  <span className="tag-empty">未设置标签</span>
+                ) : (
+                  <span className="pill-set">
+                    {project.tags.map((tag) => (
+                      <span className="tag-pill" key={tag}>
+                        {tag}
+                      </span>
+                    ))}
+                  </span>
+                )}
+              </span>
+            </div>
+            <div className="irow">
+              <span className="k">参与 Agent</span>
+              <span className="v">
+                {explicitAgents.length > 0 ? explicitAgents.join("、") : "默认全部支持项目级的 Agent"}
+              </span>
+            </div>
+            <div className="irow">
+              <span className="k">项目级技能</span>
+              <span className="v">{project.skills.length} 个</span>
+            </div>
+            <div className="irow">
+              <span className="k">全局技能</span>
+              <span className="v">{globalCount} 个（所有项目可用）</span>
+            </div>
+            <div className="irow">
+              <span className="k">目录状态</span>
+              <span className="v">
+                {project.exists ? (
+                  "正常"
+                ) : (
+                  <span className="scope-inline-note">不存在</span>
+                )}
+              </span>
+            </div>
+          </section>
+          <section className="group">
+            <div className="group-head">
+              <b>链接说明</b>
+            </div>
+            <div className="syncbox">
+              <b>按项目隔离的技能链接</b>
+              <p>
+                匹配的项目会在各 Agent 的技能目录中创建指向中央库的 junction 链接，同时从全局目录移除；
+                链接会写入项目本地的 .git/info/exclude，不会污染仓库。
+              </p>
+              <button className="btn secondary" onClick={onReconcile}>
+                <Icon name="sync" />
+                对齐链接
+              </button>
+            </div>
+          </section>
+        </div>
+      </div>
+      <div style={{ height: 26 }} />
+    </div>
+  );
+}
+
+export function Projects({
+  data,
+  onAdd,
+  onEdit,
+  onRemove,
+  onReconcile,
+  onReveal,
+  onOpenSkill,
+  onOpenLibrary,
+}: {
+  data: ScanResult;
+  onAdd: () => void;
+  onEdit: (project: ProjectView) => void;
+  onRemove: (project: ProjectView) => void;
+  onReconcile: () => void;
+  onReveal: (project: ProjectView) => void;
+  onOpenSkill: (name: string) => void;
+  onOpenLibrary: () => void;
+}) {
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selected = data.projects.find((project) => project.id === selectedId);
+  const projectSkills = data.skills.filter((skill) => skill.scope.mode !== "global");
+
+  let readyPairs = 0;
+  let pendingPairs = 0;
+  let conflictPairs = 0;
+  for (const project of data.projects) {
+    for (const skillName of project.skills) {
+      const state = projectSkillState(project, skillName);
+      if (state.kind === "ok") readyPairs += 1;
+      else if (state.kind === "conflict") conflictPairs += 1;
+      else pendingPairs += 1;
+    }
+  }
+
+  if (selected) {
+    return (
+      <ProjectDetail
+        data={data}
+        project={selected}
+        onBack={() => setSelectedId(null)}
+        onEdit={() => onEdit(selected)}
+        onRemove={() => onRemove(selected)}
+        onReveal={() => onReveal(selected)}
+        onReconcile={onReconcile}
+        onOpenSkill={onOpenSkill}
+        onOpenLibrary={onOpenLibrary}
+      />
+    );
+  }
+
+  return (
+    <div className="page">
+      <div className="page-head">
+        <div>
+          <h1>项目</h1>
+          <p className="sub">
+            按项目类型或指定项目投放技能链接：项目级技能只出现在匹配项目的技能目录中，不占用全局 Agent 上下文。
+          </p>
+        </div>
+        <div className="head-actions">
+          <button className="btn ghost" onClick={onReconcile}>
+            <Icon name="sync" />
+            对齐全部链接
+          </button>
+          <button className="btn primary" onClick={onAdd}>
+            <Icon name="plus" />
+            添加项目
+          </button>
+        </div>
+      </div>
+      <div className="statsline">
+        <span>
+          <i className="dot blue" />
+          <b>{data.projects.length}</b> 个项目
+        </span>
+        <span>
+          <i className="dot blue" />
+          <b>{projectSkills.length}</b> 个项目级技能
+        </span>
+        <span>
+          <i className="dot blue" />
+          <b>{readyPairs}</b> 项项目技能已生效
+        </span>
+        {pendingPairs + conflictPairs > 0 && (
+          <span>
+            <i className="dot orange" />
+            <b>{pendingPairs + conflictPairs}</b> 项待处理
+          </span>
+        )}
+      </div>
+      {conflictPairs > 0 && (
+        <div className="alert">
+          <span className="alert-ic">
+            <Icon name="warn" />
+          </span>
+          <div className="alert-copy">
+            <b>有 {conflictPairs} 个技能在项目目录遇到同名冲突</b>
+            <p>为避免覆盖，应用不会改动真实目录。进入项目详情查看具体位置后重新对齐。</p>
+          </div>
+        </div>
+      )}
+      <section className="group plain" style={{ marginTop: 2 }}>
+        <div className="group-head">
+          <b>已登记项目</b>
+          <span>{data.projects.length} 个</span>
+        </div>
+        {data.projects.length > 0 ? (
+          <div className="proj-cards">
+            {data.projects.map((project) => {
+              const agents = projectAgentsFor(data, project);
+              const states = project.skills.map((name) => projectSkillState(project, name));
+              const okCount = states.filter((state) => state.kind === "ok").length;
+              const conflictCount = states.filter((state) => state.kind === "conflict").length;
+              const pendingCount = states.filter(
+                (state) => state.kind === "pending" || state.kind === "noagent",
+              ).length;
+              return (
+                <div
+                  className="card project-card"
+                  key={project.id}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setSelectedId(project.id)}
+                  onKeyDown={(event) => {
+                    if (event.target !== event.currentTarget) return;
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      setSelectedId(project.id);
+                    }
+                  }}
+                >
+                  <div className="card-head">
+                    <span className={`proj-ic${project.exists ? "" : " missing"}`}>
+                      <Icon name="folder" />
+                    </span>
+                    <span className="nm">
+                      <b>{project.name}</b>
+                      <em>{project.path}</em>
+                    </span>
+                    <span className="chev">
+                      <Icon name="chev" />
+                    </span>
+                  </div>
+                  <div className="proj-card-tags">
+                    {project.tags.length === 0 ? (
+                      <span className="tag-empty">未设置标签</span>
+                    ) : (
+                      project.tags.map((tag) => (
+                        <span className="tag-pill" key={tag}>
+                          {tag}
+                        </span>
+                      ))
+                    )}
+                  </div>
+                  <div className="card-foot">
+                    <span className="left">
+                      {agents.length > 0 ? (
+                        <span className="stack">
+                          {agents.slice(0, 6).map((agent) => (
+                            <AgentAvatar key={agent.id} agent={agent} className="stack-icon" />
+                          ))}
+                          {agents.length > 6 && (
+                            <span className="stack-icon stack-more">+{agents.length - 6}</span>
+                          )}
+                        </span>
+                      ) : (
+                        <span className="none">无可用 Agent</span>
+                      )}
+                      <span className="proj-card-count">{project.skills.length} 个技能</span>
+                    </span>
+                    {!project.exists ? (
+                      <span className="pill copy">
+                        <Icon name="warn" />
+                        目录不存在
+                      </span>
+                    ) : conflictCount > 0 ? (
+                      <span className="pill copy">
+                        <Icon name="warn" />
+                        {conflictCount} 个冲突
+                      </span>
+                    ) : pendingCount > 0 ? (
+                      <span className="pill copy">
+                        <Icon name="warn" />
+                        {pendingCount} 个待对齐
+                      </span>
+                    ) : project.skills.length === 0 ? (
+                      <span className="none">暂无项目技能</span>
+                    ) : (
+                      <span className="proj-ok">
+                        <Icon name="check" />
+                        已生效 · {okCount} 个技能
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="empty">
+            <Icon name="folder" />
+            <b>还没有登记项目</b>
+            <p>点右上角「添加项目」选择项目文件夹，再给项目打上类型标签。</p>
+          </div>
+        )}
+      </section>
+      <p className="sub" style={{ fontSize: 12, marginTop: 14 }}>
+        项目链接通过 Windows junction 指向中央库，并写入项目本地的 .git/info/exclude，不会污染仓库。
       </p>
       <div style={{ height: 26 }} />
     </div>
