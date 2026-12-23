@@ -79,6 +79,14 @@ cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
 
 `pnpm tauri build` 首次运行会自动下载 NSIS/WiX 打包工具。
 
+### Pull Request 自动合并
+
+- 向 `main` 提交 PR 后会自动运行 `CI` 工作流（Frontend、Rust 两组检查）。
+- 检查通过且 PR 非草稿、与 `main` 无冲突时，`Auto Merge` 工作流会以 squash 方式自动合并，提交标题统一为 `sync: <PR 标题>`。
+- 给 PR 添加 `hold` 标签可暂停自动合并。
+- 修改 `.github/**`、`market-template/.github/**`、`src-tauri/tauri.conf.json`、`src-tauri/tauri.updater.conf.json` 的 PR 需要维护者人工合并。
+- 存在冲突或合并失败时会评论提示，请 rebase 后重新推送，CI 会重新运行。
+
 ### 发布新版本与在线升级
 
 1. 发布版本包时同步更新 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 中的版本号。
