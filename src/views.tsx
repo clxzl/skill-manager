@@ -3537,8 +3537,10 @@ export function Settings({
               ) : (
                 <button
                   className="btn secondary"
-                  onClick={() => void loginGithub()}
-                  disabled={oauthBusy !== null || !oauth?.github.configured}
+                  onClick={() =>
+                    oauth?.github.configured ? void loginGithub() : openOauthConfig("github")
+                  }
+                  disabled={oauthBusy !== null}
                 >
                   {oauthBusy === "github" ? "登录中…" : "登录"}
                 </button>
@@ -3595,8 +3597,10 @@ export function Settings({
               ) : (
                 <button
                   className="btn secondary"
-                  onClick={() => void loginGitee()}
-                  disabled={oauthBusy !== null || !oauth?.gitee.configured}
+                  onClick={() =>
+                    oauth?.gitee.configured ? void loginGitee() : openOauthConfig("gitee")
+                  }
+                  disabled={oauthBusy !== null}
                 >
                   {oauthBusy === "gitee" ? "登录中…" : "登录"}
                 </button>

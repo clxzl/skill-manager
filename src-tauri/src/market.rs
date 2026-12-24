@@ -219,7 +219,7 @@ fn fetch_text_with_token(
 ) -> Result<String, FetchError> {
     let response = agent
         .get(url)
-        .set("Authorization", &format!("Bearer {token}"))
+        .set("Authorization", &format!("token {token}"))
         .set("Accept", "application/json")
         .set("User-Agent", "Skill-Manager")
         .call();
@@ -332,7 +332,27 @@ fn gitee_access_error(error: AppError) -> AppError {
     }
 }
 
-/// Gitee 公开仓库先走 raw 快速读取；受限仓库用已保存的 Gitee 令牌走 OpenAPI；其余情况回退到 Git 浅克隆
+fn fetch_gitee_index_by_clone(repo: &str) -> Result<String, AppError> {
+    let clone = upstream::clone_shallow(repo).map_err(gitee_access_error)?;
+    let result = (|| {
+        let path = clone.join("index.json");
+        let meta = fs::metadata(&path).map_err(|_| {
+            AppError::Msg(
+                "市场仓库还没有 index.json，请先在「技能库」中发布技能，或按市场模板推送初始内容".into(),
+            )
+        })?;
+        if meta.len() > MAX_INDEX_BYTES {
+            return Err(AppError::Msg("市场索引过大".into()));
+        }
+        fs::read_to_string(&path)
+            .map_err(|error| AppError::Msg(format!("读取市场索引失败：{error}")))
+    })();
+    let _ = fs::remove_dir_all(&clone);
+    result
+}
+
+/// Gitee 公开仓库先走 raw 快速读取；受限仓库用已保存的 Gitee 令牌走 OpenAPI；
+/// API 令牌无效时回退到 Git 浅克隆（复用系统凭据管理器里已登录的 Gitee 账号）
 fn fetch_gitee_index(repo: &str, owner: &str, name: &str) -> Result<String, AppError> {
     let agent = http_agent();
     let mut denied = None;
@@ -371,30 +391,20 @@ fn fetch_gitee_index(repo: &str, owner: &str, name: &str) -> Result<String, AppE
             Err(error) => last_error = Some(error),
         }
     }
-    if let Some(error) = last_error {
-        return Err(error);
-    }
-    if let Some(code) = denied {
-        return Err(AppError::Msg(format!(
-            "无法访问 Gitee 市场仓库（HTTP {code}）：仓库可能需要登录或没有访问权限。{GITEE_AUTH_HINT}"
-        )));
-    }
-    let clone = upstream::clone_shallow(repo).map_err(gitee_access_error)?;
-    let result = (|| {
-        let path = clone.join("index.json");
-        let meta = fs::metadata(&path).map_err(|_| {
-            AppError::Msg(
-                "市场仓库还没有 index.json，请先在「技能库」中发布技能，或按市场模板推送初始内容".into(),
-            )
-        })?;
-        if meta.len() > MAX_INDEX_BYTES {
-            return Err(AppError::Msg("市场索引过大".into()));
+    match fetch_gitee_index_by_clone(repo) {
+        Ok(text) => Ok(text),
+        Err(clone_error) => {
+            if let Some(error) = last_error {
+                return Err(error);
+            }
+            if let Some(code) = denied {
+                return Err(AppError::Msg(format!(
+                    "无法访问 Gitee 市场仓库（HTTP {code}）：仓库可能需要登录或没有访问权限。{GITEE_AUTH_HINT}"
+                )));
+            }
+            Err(clone_error)
         }
-        fs::read_to_string(&path)
-            .map_err(|error| AppError::Msg(format!("读取市场索引失败：{error}")))
-    })();
-    let _ = fs::remove_dir_all(&clone);
-    result
+    }
 }
 
 pub fn catalog(repo_input: &str) -> Result<MarketCatalog, AppError> {
