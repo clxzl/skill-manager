@@ -9,7 +9,7 @@ Built with Tauri 2, React 19, TypeScript, and Rust.
 ## Features
 
 - **Central skill library**: stored at `~/.agents/skills` by default. Each skill's `SKILL.md` name and description are scanned and shown with file count, size, and modification time.
-- **Multi-agent link management**: Claude Code, Codex, Qoder, Qoder CN, Cursor, Zcode, DeepSeek Harness, Workbuddy, Workbuddy AI, Trae, and Trae CN. Only agents present on the machine are listed.
+- **Multi-agent link management**: Claude Code, Codex, Qoder, Qoder CN, Cursor, Zcode, DeepSeek Harness, Workbuddy, Workbuddy AI, Trae, Trae CN, and OpenCode. Only agents present on the machine are listed.
 - **Categories and favorites**. Star a skill on its card, or click its category to assign, change, or clear it. Combine the category and favorites filters with a name search. These preferences are saved locally for each library and survive archiving and restoring.
 - **Per-agent status** distinguishes linked skills, independent copies, source directories, and missing skills.
 - **Safe operations**: create links, replace an independent copy with a link to the central library, or merge copies. Overwrite and delete actions require confirmation.

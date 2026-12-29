@@ -25,6 +25,7 @@ pub struct AgentInfo {
     pub name: String,
     pub abbr: String,
     pub dir: String,
+    pub project_base: String,
     pub project_level: bool,
 }
 
@@ -81,40 +82,41 @@ pub struct ScanResult {
     pub projects: Vec<crate::scope::ProjectView>,
 }
 
-/// 支持在项目根目录下按 `.<agent>/skills` 读取技能目录的 Agent
-pub(crate) const CATALOG: [(&str, &str, &str, &str, bool); 11] = [
-    ("claude", "Claude Code", "CC", ".claude", true),
-    ("codex", "Codex", "X", ".codex", true),
-    ("qoder", "Qoder", "Q", ".qoder", true),
-    ("qoder-cn", "Qoder CN", "QC", ".qoder-cn", true),
-    ("cursor", "Cursor", "C", ".cursor", true),
-    ("zcode", "Zcode", "Z", ".zcode", false),
-    ("deepseek", "DeepSeek Harness", "DS", ".dsh", false),
-    ("workbuddy", "Workbuddy", "WB", ".workbuddy", false),
-    ("workbuddy-ai", "Workbuddy AI", "WA", ".workbuddy-ai", false),
-    ("trae", "Trae", "T", ".trae", true),
-    ("trae-cn", "Trae CN", "TC", ".trae-cn", true),
+/// Agent 目录定义：(id, 名称, 缩写, 全局目录, 项目内目录, 是否支持项目级作用域)
+pub(crate) const CATALOG: [(&str, &str, &str, &str, &str, bool); 12] = [
+    ("claude", "Claude Code", "CC", ".claude", ".claude", true),
+    ("codex", "Codex", "X", ".codex", ".codex", true),
+    ("qoder", "Qoder", "Q", ".qoder", ".qoder", true),
+    ("qoder-cn", "Qoder CN", "QC", ".qoder-cn", ".qoder-cn", true),
+    ("cursor", "Cursor", "C", ".cursor", ".cursor", true),
+    ("zcode", "Zcode", "Z", ".zcode", ".zcode", false),
+    ("deepseek", "DeepSeek Harness", "DS", ".dsh", ".dsh", false),
+    ("workbuddy", "Workbuddy", "WB", ".workbuddy", ".workbuddy", false),
+    ("workbuddy-ai", "Workbuddy AI", "WA", ".workbuddy-ai", ".workbuddy-ai", false),
+    ("trae", "Trae", "T", ".trae", ".trae", true),
+    ("trae-cn", "Trae CN", "TC", ".trae-cn", ".trae-cn", true),
+    ("opencode", "OpenCode", "OC", ".config/opencode", ".opencode", true),
 ];
 
-pub(crate) fn agent_base(id: &str) -> Option<&'static str> {
+pub(crate) fn agent_project_base(id: &str) -> Option<&'static str> {
     CATALOG
         .iter()
         .find(|(agent, ..)| *agent == id)
-        .map(|(_, _, _, base, _)| *base)
+        .map(|(_, _, _, _, project_base, _)| *project_base)
 }
 
 pub(crate) fn agent_project_level(id: &str) -> bool {
     CATALOG
         .iter()
         .find(|(agent, ..)| *agent == id)
-        .is_some_and(|(_, _, _, _, supported)| *supported)
+        .is_some_and(|(_, _, _, _, _, supported)| *supported)
 }
 
 pub fn agents(home: &Path, root: &Path) -> Vec<AgentInfo> {
     let central = fs::canonicalize(root).ok();
     CATALOG
         .iter()
-        .filter_map(|(id, name, abbr, base, project_level)| {
+        .filter_map(|(id, name, abbr, base, project_base, project_level)| {
             let base = home.join(base);
             if !base.is_dir() {
                 return None;
@@ -129,6 +131,7 @@ pub fn agents(home: &Path, root: &Path) -> Vec<AgentInfo> {
                 name: name.to_string(),
                 abbr: abbr.to_string(),
                 dir: dir.to_string_lossy().into_owned(),
+                project_base: project_base.to_string(),
                 project_level: *project_level,
             })
         })
@@ -1308,15 +1311,32 @@ mod tests {
         fs::create_dir_all(tmp.path().join(".qoder-cn/skills")).unwrap();
         fs::create_dir_all(tmp.path().join(".trae-cn/skills")).unwrap();
         fs::create_dir_all(tmp.path().join(".trae/skills")).unwrap();
+        fs::create_dir_all(tmp.path().join(".config/opencode/skills")).unwrap();
         let root = tmp.path().join(".agents/skills");
 
         let result = scan(&root, tmp.path());
         let ids: Vec<&str> = result.agents.iter().map(|a| a.id.as_str()).collect();
-        assert_eq!(ids, vec!["claude", "qoder", "qoder-cn", "trae", "trae-cn"]);
+        assert_eq!(
+            ids,
+            vec!["claude", "qoder", "qoder-cn", "trae", "trae-cn", "opencode"]
+        );
 
         let cn = result.agents.iter().find(|a| a.id == "qoder-cn").unwrap();
         assert_eq!(cn.name, "Qoder CN");
         assert!(cn.dir.ends_with(".qoder-cn\\skills") || cn.dir.ends_with(".qoder-cn/skills"));
+
+        let opencode = result.agents.iter().find(|a| a.id == "opencode").unwrap();
+        assert_eq!(opencode.name, "OpenCode");
+        assert_eq!(opencode.project_base, ".opencode");
+        assert!(opencode.project_level);
+        assert!(
+            opencode
+                .dir
+                .replace('\\', "/")
+                .ends_with(".config/opencode/skills")
+        );
+        create_link(&root, tmp.path(), "alpha", "opencode").unwrap();
+        assert!(tmp.path().join(".config/opencode/skills/alpha").is_symlink());
     }
 
     #[test]

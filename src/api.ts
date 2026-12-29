@@ -11,6 +11,7 @@ export interface AgentInfo {
   name: string;
   abbr: string;
   dir: string;
+  projectBase: string;
   projectLevel: boolean;
 }
 
