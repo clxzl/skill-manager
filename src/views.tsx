@@ -31,6 +31,7 @@ import {
   type MarketSkill,
   type OAuthDeviceStart,
   type OAuthStatus,
+  type PlatformInfo,
   type ProjectView,
   type ScanResult,
   type SkillDirListing,
@@ -2555,7 +2556,7 @@ function ProjectDetail({
             <div className="syncbox">
               <b>按项目隔离的技能链接</b>
               <p>
-                匹配的项目会在各 Agent 的技能目录中创建指向中央库的 junction 链接，同时从全局目录移除；
+                匹配的项目会在各 Agent 的技能目录中创建指向中央库的目录链接，同时从全局目录移除；
                 链接会写入项目本地的 .git/info/exclude，不会污染仓库。
               </p>
               <button className="btn secondary" onClick={onReconcile}>
@@ -2779,7 +2780,7 @@ export function Projects({
         )}
       </section>
       <p className="sub" style={{ fontSize: 12, marginTop: 14 }}>
-        项目链接通过 Windows junction 指向中央库，并写入项目本地的 .git/info/exclude，不会污染仓库。
+        项目链接通过目录链接（Windows 为 Junction，Linux 为符号链接）指向中央库，并写入项目本地的 .git/info/exclude，不会污染仓库。
       </p>
       <div style={{ height: 26 }} />
     </div>
@@ -2847,16 +2848,19 @@ export function Archive({
 export function SyncView({
   data,
   sync,
+  platform,
   autoSync,
   onConnect,
   onSync,
 }: {
   data: ScanResult;
   sync: SyncStatus | null;
+  platform: PlatformInfo | null;
   autoSync: AutoSyncSetting;
   onConnect: (remote: string, username: string, token: string) => Promise<boolean>;
   onSync: () => Promise<boolean>;
 }) {
+  const credentialStore = platform?.credentialStore ?? "系统凭据管理器";
   const [editing, setEditing] = useState(false);
   const [url, setUrl] = useState("");
   const [user, setUser] = useState("");
@@ -2923,7 +2927,7 @@ export function SyncView({
               <h2>{connected ? "更换远端仓库" : "连接远端仓库"}</h2>
               <p>
                 中央库本身就是 Git 工作区。地址支持 HTTPS、SSH（git@host:path）和 file://。
-                令牌只保存在 Windows 凭据管理器，不会写进仓库或配置。也可在「设置 › OAuth 登录」完成登录后，这里访问令牌留空直接连接。
+                令牌只保存在{credentialStore}，不会写进仓库或配置。也可在「设置 › OAuth 登录」完成登录后，这里访问令牌留空直接连接。
               </p>
             </div>
             <label className="wide">
@@ -2961,7 +2965,7 @@ export function SyncView({
             </label>
             {sync && !sync.gitAvailable && (
               <p className="form-warn wide">
-                未检测到 Git，请先安装 Git for Windows 并重启应用。
+                未检测到 Git，请先安装 Git 并重启应用。
               </p>
             )}
             <div className="form-actions wide">
@@ -2993,7 +2997,7 @@ export function SyncView({
             <p className="credline">
               {isHttps
                 ? sync?.credential
-                  ? "凭据已保存到 Windows 凭据管理器"
+                  ? `凭据已保存到${credentialStore}`
                   : "未保存访问令牌，推送可能失败；点「更换仓库」重新填写"
                 : "使用 SSH 密钥认证，由系统 ssh-agent 管理"}
             </p>
@@ -3097,6 +3101,7 @@ export function SyncView({
 export function Settings({
   data,
   sync,
+  platform,
   theme,
   autoSync,
   onChangeAutoSync,
@@ -3109,9 +3114,11 @@ export function Settings({
   appUpdate,
   onCheckAppUpdate,
   onInstallAppUpdate,
+  onOpenReleases,
 }: {
   data: ScanResult;
   sync: SyncStatus | null;
+  platform: PlatformInfo | null;
   theme: Theme;
   autoSync: AutoSyncSetting;
   onChangeAutoSync: (next: AutoSyncSetting) => void;
@@ -3124,7 +3131,12 @@ export function Settings({
   appUpdate: AppUpdateState;
   onCheckAppUpdate: () => void;
   onInstallAppUpdate: () => void;
+  onOpenReleases: () => void;
 }) {
+  const credentialStore = platform?.credentialStore ?? "系统凭据管理器";
+  const linkKind = platform?.linkKind ?? "自动";
+  const trayAvailable = platform?.trayAvailable ?? true;
+  const updaterSupported = platform?.updaterSupported ?? true;
   const remote = sync?.remote ?? null;
   const isHttps = remote?.startsWith("https://") ?? false;
   const [auto, setAuto] = useState<boolean | null>(null);
@@ -3353,7 +3365,7 @@ export function Settings({
           <div className="setrow">
             <div className="s-t">
               <b>开机自启</b>
-              <p>登录 Windows 后在后台启动，从托盘打开主窗口。</p>
+              <p>登录系统后在后台启动，从托盘打开主窗口。</p>
             </div>
             <button
               className={auto ? "switch on" : "switch"}
@@ -3369,9 +3381,13 @@ export function Settings({
           <div className="setrow">
             <div className="s-t">
               <b>关闭窗口</b>
-              <p>关闭时隐藏到系统托盘；退出请使用托盘菜单。</p>
+              <p>
+                {trayAvailable
+                  ? "关闭时隐藏到系统托盘；退出请使用托盘菜单。"
+                  : "当前桌面环境未启用系统托盘，关闭窗口将直接退出应用。"}
+              </p>
             </div>
-            <span className="val">隐藏到托盘</span>
+            <span className="val">{trayAvailable ? "隐藏到托盘" : "退出应用"}</span>
           </div>
         </section>
         <section className="group">
@@ -3393,9 +3409,9 @@ export function Settings({
           <div className="setrow">
             <div className="s-t">
               <b>链接方式</b>
-              <p>Windows 上优先使用 Junction，其他系统使用符号链接。</p>
+              <p>Windows 上优先使用 Junction，Linux 等系统使用符号链接。</p>
             </div>
-            <span className="val">自动（Junction）</span>
+            <span className="val">自动（{linkKind}）</span>
           </div>
         </section>
         <section className="group">
@@ -3484,12 +3500,12 @@ export function Settings({
           <div className="setrow">
             <div className="s-t">
               <b>存储位置</b>
-              <p>访问令牌只保存在 Windows 凭据管理器，不落盘、不进日志。</p>
+              <p>访问令牌只保存在{credentialStore}，不落盘、不进日志。</p>
             </div>
             <span className="val">
               {remote && isHttps
                 ? sync?.credential
-                  ? "已保存（凭据管理器）"
+                  ? `已保存（${credentialStore}）`
                   : "未保存"
                 : remote
                   ? "SSH Key（由 Git 管理）"
@@ -3615,19 +3631,29 @@ export function Settings({
           <div className="setrow">
             <div className="s-t">
               <b>当前版本</b>
-              <p>{updateSummary}</p>
+              <p>
+                {updaterSupported
+                  ? updateSummary
+                  : "当前安装方式（如 .deb）不支持应用内自动更新；请前往 GitHub Releases 下载新版，或改用 AppImage 以启用在线升级。"}
+              </p>
             </div>
             <span className="val">
               <code>{appVersion ? `v${appVersion}` : "—"}</code>
             </span>
-            <button
-              className="btn secondary"
-              disabled={updateBusy}
-              onClick={onCheckAppUpdate}
-            >
-              <Icon name="sync" className={appUpdate.status === "checking" ? "spin" : undefined} />
-              {appUpdate.status === "checking" ? "检查中…" : "检查更新"}
-            </button>
+            {updaterSupported ? (
+              <button
+                className="btn secondary"
+                disabled={updateBusy}
+                onClick={onCheckAppUpdate}
+              >
+                <Icon name="sync" className={appUpdate.status === "checking" ? "spin" : undefined} />
+                {appUpdate.status === "checking" ? "检查中…" : "检查更新"}
+              </button>
+            ) : (
+              <button className="btn secondary" onClick={onOpenReleases}>
+                前往 Releases
+              </button>
+            )}
           </div>
           {appUpdate.status === "available" && (
             <div className="setrow update-row">

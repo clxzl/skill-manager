@@ -68,6 +68,85 @@ struct AppState {
     config_path: PathBuf,
     config: Mutex<Config>,
     archive_lock: Mutex<()>,
+    tray_available: bool,
+}
+
+const RELEASES_URL: &str = "https://github.com/clxzl/skill-manager/releases/latest";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlatformInfo {
+    os: &'static str,
+    link_kind: &'static str,
+    credential_store: &'static str,
+    updater_supported: bool,
+    tray_available: bool,
+}
+
+fn current_platform_info(tray_available: bool) -> PlatformInfo {
+    #[cfg(windows)]
+    {
+        PlatformInfo {
+            os: "windows",
+            link_kind: "Junction",
+            credential_store: "Windows 凭据管理器",
+            updater_supported: true,
+            tray_available,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        PlatformInfo {
+            os: "linux",
+            link_kind: "符号链接",
+            credential_store: "系统密钥环",
+            updater_supported: std::env::var_os("APPIMAGE").is_some(),
+            tray_available,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        PlatformInfo {
+            os: "macos",
+            link_kind: "符号链接",
+            credential_store: "系统钥匙串",
+            updater_supported: true,
+            tray_available,
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        PlatformInfo {
+            os: std::env::consts::OS,
+            link_kind: "符号链接",
+            credential_store: "系统凭据管理器",
+            updater_supported: false,
+            tray_available,
+        }
+    }
+}
+
+#[tauri::command]
+fn platform_info(state: State<AppState>) -> PlatformInfo {
+    current_platform_info(state.tray_available)
+}
+
+#[tauri::command]
+fn open_releases_page(app: tauri::AppHandle) -> Result<(), AppError> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(RELEASES_URL, None::<&str>)
+        .map_err(|error| AppError::Msg(format!("无法打开浏览器：{error}")))
+}
+
+/// 当程序以 `--git-credential <action>` 启动时直接作为 Git 凭据助手运行，不初始化 GUI。
+pub fn maybe_run_git_credential_helper() -> Option<i32> {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("--git-credential") {
+        return None;
+    }
+    let action = args.next().unwrap_or_default();
+    Some(sync::run_git_credential_helper(&action))
 }
 
 impl AppState {
@@ -842,11 +921,44 @@ pub fn run() {
             let default_root = home.join(".agents").join("skills");
             let config_path = app.path().app_config_dir()?.join("config.json");
             let config = load_config(&config_path, &default_root);
+
+            let tray_available = (|| -> tauri::Result<()> {
+                let open = MenuItem::with_id(app, "open", "打开主窗口", true, None::<&str>)?;
+                let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&open, &quit])?;
+                let mut builder = TrayIconBuilder::with_id("main")
+                    .tooltip("Skill Manager")
+                    .menu(&menu)
+                    .show_menu_on_left_click(cfg!(target_os = "linux"))
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "open" => show_main(app),
+                        "quit" => app.exit(0),
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            show_main(tray.app_handle());
+                        }
+                    });
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    builder = builder.icon(icon);
+                }
+                builder.build(app)?;
+                Ok(())
+            })()
+            .is_ok();
+
             app.manage(AppState {
                 home,
                 config_path,
                 config: Mutex::new(config),
                 archive_lock: Mutex::new(()),
+                tray_available,
             });
 
             // 后台定时检查 Gitee OAuth 令牌，快过期或已过期时自动刷新
@@ -866,43 +978,22 @@ pub fn run() {
                 std::thread::sleep(wait);
             });
 
-            let open = MenuItem::with_id(app, "open", "打开主窗口", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &quit])?;
-            TrayIconBuilder::with_id("main")
-                .icon(app.default_window_icon().unwrap().clone())
-                .tooltip("Skill Manager")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open" => show_main(app),
-                    "quit" => app.exit(0),
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        show_main(tray.app_handle());
-                    }
-                })
-                .build(app)?;
-
-            if !std::env::args().any(|arg| arg == "--hidden") {
+            if !tray_available || !std::env::args().any(|arg| arg == "--hidden") {
                 show_main(app.handle());
             }
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && window.state::<AppState>().tray_available
+            {
                 api.prevent_close();
                 let _ = window.hide();
             }
         })
         .invoke_handler(tauri::generate_handler![
+            platform_info,
+            open_releases_page,
             scan_library,
             add_project,
             update_project,
@@ -972,6 +1063,7 @@ mod organization_tests {
             config_path: path.clone(),
             config: Mutex::new(load_config(&path, &root)),
             archive_lock: Mutex::new(()),
+            tray_available: true,
         };
         let state = start();
         let library = root.to_str().unwrap();

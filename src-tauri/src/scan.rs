@@ -2,13 +2,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
-use crate::upstream;
-use crate::AppError;
+use crate::{sync, upstream, AppError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -824,11 +823,10 @@ pub fn add_skill_from_repo(root: &Path, input: &str) -> Result<String, AppError>
         .unwrap_or(0);
     let tmp = std::env::temp_dir().join(format!("skill-manager-clone-{nanos}"));
     let _ = fs::remove_dir_all(&tmp);
-    let out = Command::new("git")
+    let out = sync::git_command()
         .args(["clone", "--depth", "1", "--quiet"])
         .arg(&url)
         .arg(&tmp)
-        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .output();
     let result = match out {
@@ -844,7 +842,7 @@ pub fn add_skill_from_repo(root: &Path, input: &str) -> Result<String, AppError>
                 .unwrap_or("Git 命令失败");
             Err(AppError::Msg(format!("克隆仓库失败：{message}")))
         }
-        Err(_) => Err(AppError::Msg("未找到 Git，请先安装 Git for Windows".into())),
+        Err(_) => Err(AppError::Msg(sync::GIT_MISSING_MSG.into())),
     };
     let _ = fs::remove_dir_all(&tmp);
     result
@@ -1405,10 +1403,20 @@ mod tests {
             vec!["add", "-A"],
             vec!["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
         ] {
-            let out = Command::new("git").arg("-C").arg(&src).args(args).output().unwrap();
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&src)
+                .args(args)
+                .output()
+                .unwrap();
             assert!(out.status.success());
         }
-        let url = format!("file:///{}", src.to_string_lossy().replace('\\', "/"));
+        let url = format!(
+            "file:///{}",
+            src.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
 
         let root = tmp.path().join("central");
         let message = add_skill_from_repo(&root, &format!("alpha@{url}")).unwrap();

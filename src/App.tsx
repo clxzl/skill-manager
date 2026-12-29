@@ -16,10 +16,13 @@ import {
   formatHome,
   formatSize,
   getMarketRepo,
+  getPlatformInfo,
   marketInstall,
   marketPublish,
   mergeCopies,
+  openReleasesPage,
   organizeSkill,
+  type PlatformInfo,
   reconcileLinks,
   removeProject,
   setSkillScope,
@@ -126,6 +129,7 @@ export default function App() {
   const [checking, setChecking] = useState(false);
   const [updates, setUpdates] = useState<Record<string, SkillUpdate>>({});
   const [marketRepo, setMarketRepo] = useState("");
+  const [platform, setPlatform] = useState<PlatformInfo | null>(null);
   const [appVersion, setAppVersion] = useState<string | null>(null);
   const [appUpdate, setAppUpdate] = useState<AppUpdateState>({ status: "idle" });
   const [dismissedUpdate, setDismissedUpdate] = useState(() => {
@@ -179,6 +183,12 @@ export default function App() {
   useEffect(() => {
     currentAppVersion()
       .then(setAppVersion)
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    getPlatformInfo()
+      .then(setPlatform)
       .catch(() => {});
   }, []);
 
@@ -246,6 +256,7 @@ export default function App() {
 
   const runAppUpdateCheck = useCallback(
     async (silent = false) => {
+      if (platform && !platform.updaterSupported) return;
       if (appInstallingRef.current) return;
       if (appReadyRef.current) {
         if (!silent) showToast("新版本已下载完成，请重启安装");
@@ -299,7 +310,7 @@ export default function App() {
         appCheckingRef.current = false;
       }
     },
-    [downloadAppUpdate, showToast],
+    [downloadAppUpdate, platform, showToast],
   );
 
   const dismissAppUpdate = useCallback((version: string) => {
@@ -338,13 +349,14 @@ export default function App() {
   }, [downloadAppUpdate, showToast]);
 
   useEffect(() => {
+    if (!platform?.updaterSupported) return;
     const timer = window.setTimeout(() => void runAppUpdateCheck(true), 1500);
     const interval = window.setInterval(() => void runAppUpdateCheck(true), UPDATE_CHECK_INTERVAL);
     return () => {
       window.clearTimeout(timer);
       window.clearInterval(interval);
     };
-  }, [runAppUpdateCheck]);
+  }, [platform?.updaterSupported, runAppUpdateCheck]);
 
   useEffect(() => {
     if (!sheet) return;
@@ -995,12 +1007,20 @@ export default function App() {
     }
     if (view === "sync")
       return (
-        <SyncView data={data} sync={sync} autoSync={autoSync} onConnect={connectSync} onSync={runSync} />
+        <SyncView
+          data={data}
+          sync={sync}
+          platform={platform}
+          autoSync={autoSync}
+          onConnect={connectSync}
+          onSync={runSync}
+        />
       );
     return (
       <Settings
         data={data}
         sync={sync}
+        platform={platform}
         theme={theme}
         autoSync={autoSync}
         onChangeAutoSync={changeAutoSync}
@@ -1016,6 +1036,9 @@ export default function App() {
         appUpdate={appUpdate}
         onCheckAppUpdate={() => void runAppUpdateCheck()}
         onInstallAppUpdate={() => void installAppUpdate()}
+        onOpenReleases={() => {
+          openReleasesPage().catch((error) => showToast(String(error)));
+        }}
       />
     );
   };

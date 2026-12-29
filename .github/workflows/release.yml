@@ -15,8 +15,21 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    runs-on: windows-latest
+  build:
+    name: Build (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64
+            os: windows-latest
+            artifact: release-windows
+            bundles: nsis,msi
+          - label: Linux x64
+            os: ubuntu-22.04
+            artifact: release-linux
+            bundles: deb,appimage
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -24,6 +37,23 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
           fetch-tags: true
+
+      - name: Install Linux system dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            xdg-utils
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -47,36 +77,116 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Build Tauri bundles
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          set -euo pipefail
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            pnpm tauri build --config src-tauri/tauri.updater.conf.json --bundles "${{ matrix.bundles }}"
+          else
+            pnpm tauri build --bundles "${{ matrix.bundles }}"
+          fi
+
+      - name: Collect bundle assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-staging
+          find src-tauri/target/release/bundle -type f \( \
+            -name "*.exe" -o -name "*.exe.sig" -o \
+            -name "*.msi" -o -name "*.msi.sig" -o \
+            -name "*.deb" -o \
+            -name "*.AppImage" -o -name "*.AppImage.sig" \
+          \) -exec cp {} release-staging/ \;
+          ls -la release-staging
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: release-staging/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          pattern: release-*
+
       - name: Generate release notes
-        id: notes
         shell: bash
         env:
           TAG_NAME: ${{ inputs.tag || github.ref_name }}
         run: |
+          set -euo pipefail
           prev=$(git tag --sort=-v:refname | grep -v "^${TAG_NAME}$" | head -n 1 || true)
           if [ -n "$prev" ]; then range="${prev}..HEAD"; else range="HEAD"; fi
           commits=$(git log "$range" --no-merges --pretty=format:"- %s" | grep -v '^- sync: 版本升至' || true)
           {
-            echo "notes<<EOF"
             echo "## ${TAG_NAME} 更新内容"
             echo
             echo "${commits:-（无提交记录）}"
             echo
-            echo "Windows x64 安装包；应用内在线升级会读取本 Release 的 latest.json。"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
+            echo "包含 Windows x64（NSIS / MSI）与 Linux x64（AppImage / deb）安装包；Windows 与 Linux AppImage 的应用内在线升级会读取本 Release 的 latest.json。"
+          } > release-notes.md
 
-      - name: Build and publish release
-        uses: tauri-apps/tauri-action@v0
+      - name: Prepare release assets and latest.json
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        with:
-          tagName: ${{ inputs.tag || github.ref_name }}
-          releaseName: "Skill Manager ${{ inputs.tag || github.ref_name }}"
-          releaseBody: ${{ steps.notes.outputs.notes }}
-          releaseDraft: false
-          prerelease: false
-          includeUpdaterJson: true
-          updaterJsonPreferNsis: true
-          args: --config src-tauri/tauri.updater.conf.json --bundles nsis,msi
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          args=(
+            --input release-artifacts
+            --output release-upload
+            --tag "$TAG_NAME"
+            --repo "$GITHUB_REPOSITORY"
+            --notes-file release-notes.md
+          )
+          if [ "$HAS_SIGNING_KEY" = "true" ]; then
+            args+=(--require-signatures)
+          fi
+          node scripts/build-release-manifest.mjs "${args[@]}"
+          ls -la release-upload
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release edit "$TAG_NAME" \
+              --title "Skill Manager ${TAG_NAME}" \
+              --notes-file release-notes.md \
+              --draft=false \
+              --prerelease=false
+            gh release upload "$TAG_NAME" release-upload/* --clobber
+          else
+            gh release create "$TAG_NAME" release-upload/* \
+              --title "Skill Manager ${TAG_NAME}" \
+              --notes-file release-notes.md
+          fi

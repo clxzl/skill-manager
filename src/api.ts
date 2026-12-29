@@ -194,6 +194,16 @@ export interface SyncStatus {
   commits: SyncCommit[];
 }
 
+export interface PlatformInfo {
+  os: string;
+  linkKind: string;
+  credentialStore: string;
+  updaterSupported: boolean;
+  trayAvailable: boolean;
+}
+
+export const getPlatformInfo = () => invoke<PlatformInfo>("platform_info");
+export const openReleasesPage = () => invoke<void>("open_releases_page");
 export const scanLibrary = () => invoke<ScanResult>("scan_library");
 export const addProject = (
   path: string,

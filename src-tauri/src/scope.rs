@@ -213,7 +213,14 @@ fn is_managed_link(link: &Path, target: &Path) -> bool {
         let raw = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
         let expected = target.to_string_lossy();
         let expected = expected.strip_prefix(r"\\?\").unwrap_or(&expected);
-        raw.eq_ignore_ascii_case(expected)
+        #[cfg(windows)]
+        {
+            raw.eq_ignore_ascii_case(expected)
+        }
+        #[cfg(not(windows))]
+        {
+            raw == expected
+        }
     })
 }
 

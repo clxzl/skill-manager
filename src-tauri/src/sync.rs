@@ -1,11 +1,17 @@
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::AppError;
+
+pub(crate) const GIT_MISSING_MSG: &str = "未找到 Git，请先安装 Git";
+
+#[cfg(not(windows))]
+const GIT_CREDENTIAL_SERVICE: &str = "com.skillmanager.desktop.git";
+const MAX_CREDENTIAL_STDIN_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,24 +54,43 @@ impl SyncStatus {
     }
 }
 
-/// 每一项 git 命令都强制只用 Windows 凭据管理器，凭据不落盘
-fn command_base() -> Command {
+#[cfg(any(not(windows), test))]
+fn posix_shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// 每一项 git 命令都强制使用受控凭据助手，凭据不落盘
+pub(crate) fn git_command() -> Command {
     let mut command = Command::new("git");
     command
-        .args(["-c", "credential.helper=", "-c", "credential.helper=manager"])
+        .arg("-c")
+        .arg("credential.helper=")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
+        command
+            .arg("-c")
+            .arg("credential.helper=manager")
+            .creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_str) = exe.to_str()
+            && !exe_str.contains(['\n', '\r', '\0'])
+        {
+            let helper = format!("!{} --git-credential", posix_shell_quote(exe_str));
+            command.arg("-c").arg(format!("credential.helper={helper}"));
+        }
     }
     command
 }
 
 fn git(root: &Path, args: &[&str]) -> Command {
-    let mut command = command_base();
+    let mut command = git_command();
     command.arg("-C").arg(root).args(args);
     command
 }
@@ -73,7 +98,7 @@ fn git(root: &Path, args: &[&str]) -> Command {
 fn output(root: &Path, args: &[&str]) -> Result<Output, AppError> {
     git(root, args)
         .output()
-        .map_err(|_| AppError::Msg("未找到 Git，请先安装 Git for Windows".into()))
+        .map_err(|_| AppError::Msg(GIT_MISSING_MSG.into()))
 }
 
 fn run(root: &Path, args: &[&str]) -> Result<String, AppError> {
@@ -115,7 +140,7 @@ fn git_error(out: &Output) -> AppError {
 }
 
 pub fn git_available() -> bool {
-    command_base()
+    git_command()
         .arg("--version")
         .output()
         .is_ok_and(|out| out.status.success())
@@ -261,7 +286,122 @@ fn validate_remote(remote: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredCredential {
+    pub username: String,
+    pub password: String,
+}
+
+fn normalize_https_origin(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if !trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        return None;
+    }
+    let rest = trimmed.get(8..)?;
+    if rest.is_empty() {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    if host_port.is_empty()
+        || host_port
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return None;
+    }
+    let normalized = host_port.to_ascii_lowercase();
+    let normalized = normalized.strip_suffix(":443").unwrap_or(&normalized);
+    if normalized.is_empty() {
+        return None;
+    }
+    Some(format!("https://{normalized}"))
+}
+
+fn parse_git_credential_origin(input: &str) -> Option<String> {
+    let mut protocol = "";
+    let mut host = "";
+    let mut url = "";
+    for raw in input.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            match key {
+                "url" => url = value.trim(),
+                "protocol" => protocol = value.trim(),
+                "host" => host = value.trim(),
+                _ => {}
+            }
+        }
+    }
+    if !url.is_empty() {
+        return normalize_https_origin(url);
+    }
+    if protocol.eq_ignore_ascii_case("https") && !host.is_empty() {
+        return normalize_https_origin(&format!("https://{host}"));
+    }
+    None
+}
+
+fn format_git_credential_output(cred: &StoredCredential) -> Option<String> {
+    let username = cred.username.trim();
+    let password = cred.password.trim();
+    if password.is_empty()
+        || username.contains(['\n', '\r', '\0'])
+        || password.contains(['\n', '\r', '\0'])
+    {
+        return None;
+    }
+    let username = if username.is_empty() { "oauth2" } else { username };
+    Some(format!("username={username}\npassword={password}\n"))
+}
+
+fn handle_git_credential_request<F>(action: &str, input: &str, lookup: F) -> Option<String>
+where
+    F: FnOnce(&str) -> Option<StoredCredential>,
+{
+    if action != "get" {
+        return None;
+    }
+    let origin = parse_git_credential_origin(input)?;
+    let cred = lookup(&origin)?;
+    format_git_credential_output(&cred)
+}
+
+/// 供 `skill-manager --git-credential <get|store|erase>` 子模式调用，从系统密钥环提供 HTTPS 凭据
+pub fn run_git_credential_helper(action: &str) -> i32 {
+    if action != "get" {
+        return 0;
+    }
+    let mut raw = Vec::new();
+    if io::stdin()
+        .take(MAX_CREDENTIAL_STDIN_BYTES)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        return 0;
+    }
+    let input = String::from_utf8_lossy(&raw);
+    if let Some(reply) =
+        handle_git_credential_request(action, &input, |origin| credential_fill(origin).ok())
+    {
+        let _ = io::stdout().write_all(reply.as_bytes());
+        let _ = io::stdout().flush();
+    }
+    0
+}
+
+#[cfg(windows)]
 fn credential(action: &str, url: &str, username: &str, password: Option<&str>) -> Result<String, AppError> {
+    use std::process::Stdio;
     let mut input = format!("url={url}\n");
     if !username.is_empty() {
         input.push_str(&format!("username={username}\n"));
@@ -271,14 +411,14 @@ fn credential(action: &str, url: &str, username: &str, password: Option<&str>) -
     }
     input.push('\n');
 
-    let mut child = command_base()
+    let mut child = git_command()
         .arg("credential")
         .arg(action)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| AppError::Msg("未找到 Git，请先安装 Git for Windows".into()))?;
+        .map_err(|_| AppError::Msg(GIT_MISSING_MSG.into()))?;
     child
         .stdin
         .take()
@@ -291,6 +431,7 @@ fn credential(action: &str, url: &str, username: &str, password: Option<&str>) -
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+#[cfg(windows)]
 fn credential_store(url: &str, username: &str, token: &str) -> Result<(), AppError> {
     if username.contains(['\n', '\r']) || token.contains(['\n', '\r']) {
         return Err(AppError::Msg("用户名或令牌包含非法字符".into()));
@@ -312,29 +453,77 @@ fn credential_store(url: &str, username: &str, token: &str) -> Result<(), AppErr
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn git_keyring_entry(url: &str) -> Result<keyring::Entry, AppError> {
+    let origin = normalize_https_origin(url)
+        .ok_or_else(|| AppError::Msg("仅支持为 HTTPS 地址保存访问令牌".into()))?;
+    keyring::Entry::new(GIT_CREDENTIAL_SERVICE, &origin)
+        .map_err(|error| AppError::Msg(format!("无法访问系统密钥环：{error}")))
+}
+
+#[cfg(not(windows))]
+fn credential_store(url: &str, username: &str, token: &str) -> Result<(), AppError> {
+    if username.contains(['\n', '\r', '\0']) || token.contains(['\n', '\r', '\0']) {
+        return Err(AppError::Msg("用户名或令牌包含非法字符".into()));
+    }
+    let username = if username.is_empty() { "oauth2" } else { username };
+    let payload = serde_json::to_string(&StoredCredential {
+        username: username.to_string(),
+        password: token.to_string(),
+    })?;
+    let entry = git_keyring_entry(url)?;
+    entry.set_password(&payload).map_err(|error| {
+        AppError::Msg(format!(
+            "无法把凭据保存到系统密钥环，请确认已启动并解锁密钥环服务（如 GNOME Keyring / KWallet），或改用 SSH 地址（{error}）"
+        ))
+    })?;
+    let stored = entry
+        .get_password()
+        .ok()
+        .and_then(|raw| serde_json::from_str::<StoredCredential>(&raw).ok())
+        .is_some_and(|cred| cred.password == token);
+    if !stored {
+        return Err(AppError::Msg(
+            "无法把凭据保存到系统密钥环，请确认已启动并解锁密钥环服务（如 GNOME Keyring / KWallet），或改用 SSH 地址".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// 将 OAuth 登录得到的令牌写入系统凭据管理器，供 Git 克隆/推送与市场发布复用
 pub(crate) fn store_credential(url: &str, username: &str, token: &str) -> Result<(), AppError> {
     credential_store(url, username, token)
 }
 
 /// 退出登录时从系统凭据管理器移除令牌
+#[cfg(windows)]
 pub(crate) fn remove_credential(url: &str, username: &str) -> Result<(), AppError> {
     credential("reject", url, username, None).map(|_| ())
 }
 
-fn credential_saved(url: &str) -> bool {
-    credential("fill", url, "", None).is_ok_and(|out| {
-        out.lines()
-            .any(|line| line.starts_with("password=") && line.len() > "password=".len())
-    })
+/// 退出登录时从系统密钥环移除令牌
+#[cfg(not(windows))]
+pub(crate) fn remove_credential(url: &str, username: &str) -> Result<(), AppError> {
+    let entry = git_keyring_entry(url)?;
+    if !username.is_empty()
+        && let Ok(existing) = credential_fill(url)
+        && !existing.username.is_empty()
+        && existing.username != username
+    {
+        return Ok(());
+    }
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(AppError::Msg(format!("删除系统密钥环凭据失败：{error}"))),
+    }
 }
 
-pub(crate) struct StoredCredential {
-    pub username: String,
-    pub password: String,
+fn credential_saved(url: &str) -> bool {
+    credential_fill(url).is_ok_and(|cred| !cred.password.is_empty())
 }
 
 /// 从系统凭据管理器读取指定站点的 Git 凭据（不落盘、不进日志）
+#[cfg(windows)]
 pub(crate) fn credential_fill(url: &str) -> Result<StoredCredential, AppError> {
     let out = credential("fill", url, "", None)?;
     let field = |key: &str| {
@@ -350,6 +539,21 @@ pub(crate) fn credential_fill(url: &str) -> Result<StoredCredential, AppError> {
     })
 }
 
+/// 从系统密钥环读取指定站点的 Git 凭据（不落盘、不进日志）
+#[cfg(not(windows))]
+pub(crate) fn credential_fill(url: &str) -> Result<StoredCredential, AppError> {
+    let entry = git_keyring_entry(url)?;
+    let raw = entry
+        .get_password()
+        .map_err(|_| AppError::Msg("未在系统密钥环中找到对应凭据".into()))?;
+    let cred: StoredCredential = serde_json::from_str(&raw)
+        .map_err(|_| AppError::Msg("系统密钥环中的凭据格式无效".into()))?;
+    if cred.password.trim().is_empty() {
+        return Err(AppError::Msg("未在系统密钥环中找到有效令牌".into()));
+    }
+    Ok(cred)
+}
+
 /// 从系统凭据管理器读取 gitee.com 的访问令牌，用于 Gitee API 读取私有市场索引
 pub(crate) fn gitee_token() -> Option<String> {
     let credential = credential_fill("https://gitee.com").ok()?;
@@ -359,14 +563,10 @@ pub(crate) fn gitee_token() -> Option<String> {
 
 /// 从系统凭据管理器读取 github.com 的访问令牌，用于市场发布 API
 pub(crate) fn github_token() -> Result<String, AppError> {
-    let out = credential("fill", "https://github.com", "", None).map_err(|_| {
+    let credential = credential_fill("https://github.com").map_err(|_| {
         AppError::Msg("未找到 GitHub 令牌，请先在「同步」页连接 GitHub 仓库并保存访问令牌".into())
     })?;
-    let token = out
-        .lines()
-        .find_map(|line| line.strip_prefix("password="))
-        .map(|value| value.trim().to_string())
-        .unwrap_or_default();
+    let token = credential.password.trim().to_string();
     if token.is_empty() {
         return Err(AppError::Msg(
             "未找到 GitHub 令牌，请先在「同步」页连接 GitHub 仓库并保存访问令牌（需 repo 权限）".into(),
@@ -379,7 +579,7 @@ pub(crate) fn github_token() -> Result<String, AppError> {
 pub fn connect(root: &Path, remote: &str, username: &str, token: &str) -> Result<bool, AppError> {
     validate_remote(remote)?;
     if !git_available() {
-        return Err(AppError::Msg("未找到 Git，请先安装 Git for Windows".into()));
+        return Err(AppError::Msg(GIT_MISSING_MSG.into()));
     }
     fs::create_dir_all(root)?;
 
@@ -430,7 +630,7 @@ fn has_staged_changes(root: &Path) -> Result<bool, AppError> {
 
 pub fn sync_now(root: &Path, skills: usize) -> Result<SyncStatus, AppError> {
     if !git_available() {
-        return Err(AppError::Msg("未找到 Git，请先安装 Git for Windows".into()));
+        return Err(AppError::Msg(GIT_MISSING_MSG.into()));
     }
     if !is_repo(root) || remote_url(root).is_none() {
         return Err(AppError::Msg("尚未连接远端仓库".into()));
@@ -499,7 +699,13 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success());
-        let url = format!("file:///{}", remote.to_string_lossy().replace('\\', "/"));
+        let url = format!(
+            "file:///{}",
+            remote
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
         (remote, url)
     }
 
@@ -526,6 +732,55 @@ mod tests {
         assert!(validate_remote("http://host/repo").is_err());
         assert!(validate_remote("https://token@github.com/u/repo.git").is_err());
         assert!(validate_remote("https://host/repo\nusername=x").is_err());
+    }
+
+    #[test]
+    fn credential_helper_protocol_parses_and_formats_safely() {
+        assert_eq!(
+            normalize_https_origin("https://GitHub.com/owner/repo.git").as_deref(),
+            Some("https://github.com")
+        );
+        assert_eq!(
+            normalize_https_origin("https://gitee.com:443/u/r").as_deref(),
+            Some("https://gitee.com")
+        );
+        assert_eq!(
+            normalize_https_origin("https://git.internal:8443/a/b").as_deref(),
+            Some("https://git.internal:8443")
+        );
+        assert_eq!(normalize_https_origin("http://github.com/a/b"), None);
+        assert_eq!(normalize_https_origin("中文仓库地址"), None);
+        assert_eq!(posix_shell_quote("/tmp/a'b c/bin"), "'/tmp/a'\\''b c/bin'");
+
+        let reply = handle_git_credential_request(
+            "get",
+            "protocol=https\nhost=GitHub.com\npath=u/r.git\n\n",
+            |origin| {
+                assert_eq!(origin, "https://github.com");
+                Some(StoredCredential {
+                    username: "alice".into(),
+                    password: "secret".into(),
+                })
+            },
+        );
+        assert_eq!(reply.as_deref(), Some("username=alice\npassword=secret\n"));
+
+        // 非 get 动作不输出凭据
+        assert_eq!(
+            handle_git_credential_request("store", "protocol=https\nhost=github.com\n\n", |_| {
+                panic!("store should not query keyring")
+            }),
+            None
+        );
+
+        // 含换行字符时拒绝输出，防止协议注入
+        assert_eq!(
+            format_git_credential_output(&StoredCredential {
+                username: "alice".into(),
+                password: "bad\nvalue".into(),
+            }),
+            None
+        );
     }
 
     #[test]

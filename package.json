@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "typecheck": "tsc --noEmit",
-    "test": "node scripts/check-auto-sync.ts",
+    "test": "node scripts/check-auto-sync.ts && node scripts/check-release-manifest.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

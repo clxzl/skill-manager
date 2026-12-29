@@ -7,7 +7,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{scan, AppError};
+use crate::{scan, sync, AppError};
 
 pub const SOURCE_FILE: &str = ".skill-source.json";
 pub const MARKET_META_FILE: &str = ".market.json";
@@ -71,18 +71,7 @@ pub(crate) fn write_source(dir: &Path, source: &SkillSource) -> Result<(), AppEr
 }
 
 fn git() -> Command {
-    let mut command = Command::new("git");
-    command
-        .args(["-c", "credential.helper=", "-c", "credential.helper=manager"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "never");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    command
+    sync::git_command()
 }
 
 fn last_line(output: &std::process::Output) -> String {
@@ -112,7 +101,7 @@ pub(crate) fn clone_shallow(repo: &str) -> Result<PathBuf, AppError> {
         .arg(&tmp)
         .stdin(Stdio::null())
         .output()
-        .map_err(|_| AppError::Msg("未找到 Git，请先安装 Git for Windows".into()))?;
+        .map_err(|_| AppError::Msg(sync::GIT_MISSING_MSG.into()))?;
     if !out.status.success() {
         let _ = fs::remove_dir_all(&tmp);
         return Err(AppError::Msg(format!("克隆仓库失败：{}", last_line(&out))));
@@ -126,7 +115,7 @@ pub(crate) fn head_commit(dir: &Path) -> Result<String, AppError> {
         .arg(dir)
         .args(["rev-parse", "HEAD"])
         .output()
-        .map_err(|_| AppError::Msg("未找到 Git，请先安装 Git for Windows".into()))?;
+        .map_err(|_| AppError::Msg(sync::GIT_MISSING_MSG.into()))?;
     if !out.status.success() {
         return Err(AppError::Msg(format!("无法读取提交版本：{}", last_line(&out))));
     }
@@ -158,7 +147,7 @@ fn repo_head(repo: &str) -> Result<String, AppError> {
         .args(["ls-remote", repo, "HEAD"])
         .stdin(Stdio::null())
         .output()
-        .map_err(|_| AppError::Msg("未找到 Git，请先安装 Git for Windows".into()))?;
+        .map_err(|_| AppError::Msg(sync::GIT_MISSING_MSG.into()))?;
     if !out.status.success() {
         return Err(AppError::Msg(last_line(&out)));
     }
@@ -227,7 +216,7 @@ pub(crate) fn hash_files(dir: &Path) -> Result<BTreeMap<String, String>, AppErro
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| AppError::Msg("未找到 Git，请先安装 Git for Windows".into()))?;
+        .map_err(|_| AppError::Msg(sync::GIT_MISSING_MSG.into()))?;
     let mut input = String::new();
     for (_, path) in &files {
         input.push_str(&path_for_git(path));
@@ -499,7 +488,12 @@ mod tests {
         let out = Command::new("git").args(["init", "-q"]).arg(&src).output().unwrap();
         assert!(out.status.success());
         commit(&src, "v1");
-        let url = format!("file:///{}", src.to_string_lossy().replace('\\', "/"));
+        let url = format!(
+            "file:///{}",
+            src.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
         (src, url)
     }
 

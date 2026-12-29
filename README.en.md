@@ -2,7 +2,7 @@
 
 [中文](README.md) | English
 
-A Windows desktop app for managing AI agent skills in one place. The central library is the single source of truth; each agent directory links to it. Built-in Git sync keeps the library in step with a remote repository such as GitHub or Gitee.
+A desktop app for Windows and Linux that manages AI agent skills in one place. The central library is the single source of truth; each agent directory links to it. Built-in Git sync keeps the library in step with a remote repository such as GitHub or Gitee.
 
 Built with Tauri 2, React 19, TypeScript, and Rust.
 
@@ -17,18 +17,27 @@ Built with Tauri 2, React 19, TypeScript, and Rust.
 - **Install from a repository**: accepts `skill@owner/repo`, `owner/repo`, `https://github.com/owner/repo`, and `file://` URLs. Detects either a root `SKILL.md` or `skills/*/SKILL.md`, installs from a shallow clone, and never copies `.git`.
 - **Git sync**: commits local changes, fetches and rebases onto the remote branch, then pushes. On conflict, the sync stops and lists the conflicting files for manual resolution. Force push is never used.
 - **Auto-sync**: optional background sync every 5/10/30/60 minutes (off by default), configured in Settings. Keeps running on schedule while the window is hidden to the tray.
-- **In-app updates**: checks GitHub Releases silently at startup and every 10 minutes, downloads a new version in the background, and prompts you to restart when the download completes. In **Settings › Software Update** you can check manually, read release notes, and restart to install.
-- **Credential safety**: access tokens are written only to Windows Credential Manager, never to the config file or logs.
+- **In-app updates**: checks GitHub Releases silently at startup and every 10 minutes, downloads a new version in the background, and prompts you to restart when the download completes (supported on Windows and Linux AppImage; `.deb` installations link directly to Releases in **Settings › Software Update**).
+- **Credential safety**: access tokens are written only to the OS credential store (Windows Credential Manager / Linux Secret Service keyring), never to the config file or logs. On Linux, Skill Manager uses a built-in Git credential helper backed by the keyring so no external GCM installation is required.
 - **OAuth sign-in**: configure OAuth app credentials under **Settings › OAuth Sign-in**, then sign in with GitHub Device Flow or the Gitee authorization code flow. You can view account status, refresh the Gitee token, and sign out. OAuth tokens are shared by Git sync and the skill market.
 
 ## Download
 
-Get the Windows x64 installer from [Releases](https://github.com/clxzl/skill-manager/releases/latest):
+Get the installer for your platform from [Releases](https://github.com/clxzl/skill-manager/releases/latest):
+
+**Windows x64**
 
 - `Skill-Manager_<version>_x64-setup.exe` (NSIS, recommended)
 - `Skill-Manager_<version>_x64_en-US.msi`
 
 Requirements: Windows 10/11 x64. Windows 10 requires the WebView2 Runtime. The installers are not code-signed, so SmartScreen may warn on first launch.
+
+**Linux x64**
+
+- `Skill-Manager_<version>_amd64.AppImage` (recommended, supports in-app updates)
+- `Skill-Manager_<version>_amd64.deb` (Debian / Ubuntu)
+
+Requirements: 64-bit Linux (glibc 2.35+, e.g. Ubuntu 22.04+) with a Freedesktop Secret Service keyring (such as GNOME Keyring or KWallet) for storing HTTPS tokens and OAuth sessions.
 
 ## Quick start
 
@@ -63,8 +72,9 @@ Requirements:
 
 - Node.js 20+ and pnpm
 - Rust stable (edition 2024)
-- Git for Windows (runtime dependency for sync)
-- WebView2 Runtime
+- Git (runtime dependency for sync)
+- Windows: WebView2 Runtime
+- Linux (Ubuntu / Debian): `libwebkit2gtk-4.1-dev`, `build-essential`, `libxdo-dev`, `libssl-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `patchelf`, `xdg-utils`
 
 ```bash
 pnpm install
@@ -83,7 +93,7 @@ The first `pnpm tauri build` downloads the NSIS/WiX bundling tools automatically
 
 1. When a change touching application code (`src/**`, `src-tauri/**`, `package.json`, and similar) is pushed to `main`, the `Auto Release` workflow bumps the patch version in `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`, commits `sync: 版本升至 <version>`, tags `v<version>`, and then calls the `Release` workflow to build and publish.
 2. Documentation-only or workflow-only changes do not trigger auto-release; commits whose message starts with `sync: 版本升至` or contains `[skip release]` are skipped too.
-3. You can still release manually: update the version files above, commit, and push a `v*` tag (for example, `git tag v0.3.0 && git push origin v0.3.0`). The GitHub Actions `Release` workflow builds the Windows installers, signs them, publishes the GitHub Release, and uploads `latest.json`.
+3. You can still release manually: update the version files above, commit, and push a `v*` tag (for example, `git tag v0.3.0 && git push origin v0.3.0`). The GitHub Actions `Release` workflow builds Windows (NSIS / MSI) and Linux (AppImage / deb) packages in parallel, signs updater artifacts, publishes the GitHub Release, and uploads the merged `latest.json`.
 4. The app checks `https://github.com/clxzl/skill-manager/releases/latest/download/latest.json` and verifies installer signatures with `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`.
 
 Before using automated releases, add `TAURI_SIGNING_PRIVATE_KEY` to the repository's GitHub Actions secrets with the contents of the Tauri updater signing private key (for example `~/.tauri/skill-manager.key`, never commit it). Add `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` as well if the key has a password.
@@ -92,22 +102,23 @@ Local builds and overwrite installs can still run `pnpm tauri build` without a s
 
 ## Data and security
 
-| Item | Location |
-| --- | --- |
-| Central skill library | `%USERPROFILE%\.agents\skills` (configurable) |
-| Archive | `%USERPROFILE%\.agents\archive` |
-| App config | `%APPDATA%\com.skillmanager.desktop\config.json` |
-| Git credentials | Windows Credential Manager |
+| Item | Windows | Linux |
+| --- | --- | --- |
+| Central skill library | `%USERPROFILE%\.agents\skills` (configurable) | `~/.agents/skills` (configurable) |
+| Archive | `%USERPROFILE%\.agents\archive` | `~/.agents/archive` |
+| App config | `%APPDATA%\com.skillmanager.desktop\config.json` | `~/.config/com.skillmanager.desktop/config.json` |
+| Git / OAuth credentials | Windows Credential Manager | System keyring (Secret Service) |
 
 - Filesystem, Git, and credential operations all live in Rust; paths are canonicalized and validated. Scanning does not follow symlinks.
-- Windows junctions are preferred for links. Only individual skills are linked, and existing real directories are never overwritten.
+- Windows junctions are preferred on Windows and symlinks on Linux. Only individual skills are linked, and existing real directories are never overwritten.
 - Removing a link deletes the link only, not the content in the central library. Deleting a skill sends it to the system recycle bin.
 - Changes are fetched and rebased before pushing. Force push is never used. Tokens are never written to disk or logs.
 
 ## Known limitations
 
-- Windows only.
-- Sync requires Git and a working credential manager (Git Credential Manager) on the machine.
+- Official releases target Windows x64 and Linux x64 (macOS builds are not included yet).
+- Sync requires Git; Windows uses Git Credential Manager, and Linux uses a running/unlocked Secret Service keyring (GNOME Keyring / KWallet), or SSH URLs.
+- In-app updates on Linux are supported for AppImage only; `.deb` installations update by downloading a new package from Releases.
 - Conflicts must be resolved manually with an external Git tool; the app does not auto-merge.
 - Auto-sync runs on a fixed interval; there is no file-level real-time watching.
 

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -572,29 +572,14 @@ fn ensure_fork(api: &GitHub, owner: &str, repo: &str, login: &str) -> Result<Str
     )))
 }
 
-fn git_command() -> Command {
-    let mut command = Command::new("git");
-    command
-        .args(["-c", "credential.helper=", "-c", "credential.helper=manager"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "never");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    command
-}
-
 fn git_output(dir: &Path, args: &[&str]) -> Result<Output, AppError> {
-    git_command()
+    sync::git_command()
         .arg("-C")
         .arg(dir)
         .args(args)
         .stdin(Stdio::null())
         .output()
-        .map_err(|_| AppError::Msg("未找到 Git，请先安装 Git for Windows".into()))
+        .map_err(|_| AppError::Msg(sync::GIT_MISSING_MSG.into()))
 }
 
 fn git_last_line(output: &Output) -> String {
@@ -1819,7 +1804,13 @@ mod tests {
             .output()
             .unwrap();
         assert!(init.status.success());
-        let url = format!("file:///{}", remote.to_string_lossy().replace('\\', "/"));
+        let url = format!(
+            "file:///{}",
+            remote
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
 
         let root = tmp.path().join("central");
         fs::create_dir_all(&root).unwrap();
@@ -1876,7 +1867,13 @@ mod tests {
             .output()
             .unwrap();
         assert!(init.status.success());
-        let url = format!("file:///{}", remote.to_string_lossy().replace('\\', "/"));
+        let url = format!(
+            "file:///{}",
+            remote
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
         let root = tmp.path().join("central");
         fs::create_dir_all(&root).unwrap();
         let alice = Publisher {
@@ -1939,7 +1936,13 @@ mod tests {
             .output()
             .unwrap();
         assert!(init.status.success());
-        let url = format!("file:///{}", remote.to_string_lossy().replace('\\', "/"));
+        let url = format!(
+            "file:///{}",
+            remote
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
         let alice = Publisher {
             provider: "gitee".into(),
             login: "alice".into(),
@@ -2116,7 +2119,12 @@ mod tests {
         let out = Command::new("git").args(["init", "-q"]).arg(&repo).output().unwrap();
         assert!(out.status.success());
         commit(&repo, "v1");
-        let url = format!("file:///{}", repo.to_string_lossy().replace('\\', "/"));
+        let url = format!(
+            "file:///{}",
+            repo.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
 
         let root = tmp.path().join("central");
         install_from(&root, &url, "alpha").unwrap();
