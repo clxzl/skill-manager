@@ -56,6 +56,7 @@ import claudeIcon from "./assets/agents/claude.svg";
 import cursorIcon from "./assets/agents/cursor.svg";
 import deepseekIcon from "./assets/agents/deepseek.svg";
 import openaiIcon from "./assets/agents/openai.svg";
+import opencodeIcon from "./assets/agents/opencode.svg";
 import qoderIcon from "./assets/agents/qoder.svg";
 import traeIcon from "./assets/agents/trae.svg";
 import workbuddyIcon from "./assets/agents/workbuddy.svg";
@@ -73,6 +74,7 @@ const agentIcons: Record<string, string> = {
   "workbuddy-ai": workbuddyIcon,
   trae: traeIcon,
   "trae-cn": traeIcon,
+  opencode: opencodeIcon,
 };
 
 function AgentAvatar({ agent, className }: { agent: AgentInfo; className: string }) {
@@ -2256,13 +2258,8 @@ type ProjectSkillState = {
   links: ProjectView["links"];
 };
 
-function projectAgentBase(agent: AgentInfo): string {
-  const parts = agent.dir.replace(/[\\/]+$/, "").split(/[\\/]/);
-  return parts.length >= 2 ? parts[parts.length - 2] : `.${agent.id}`;
-}
-
 function projectAgentDir(projectPath: string, agent: AgentInfo): string {
-  return `${projectPath.replace(/[\\/]+$/, "")}/${projectAgentBase(agent)}/skills`;
+  return `${projectPath.replace(/[\\/]+$/, "")}/${agent.projectBase}/skills`;
 }
 
 function projectSkillState(project: ProjectView, skillName: string): ProjectSkillState {

@@ -345,11 +345,11 @@ pub fn reconcile(
         let mut exclude_patterns: BTreeSet<String> = BTreeSet::new();
 
         // 清理项目下所有支持项目级目录的 Agent 目录中的过期托管链接
-        for (agent_id, _, _, base, project_level) in scan::CATALOG {
+        for (agent_id, _, _, _, project_base, project_level) in scan::CATALOG {
             if !project_level {
                 continue;
             }
-            let Ok(dir) = project_skill_dir(&project_root, base) else {
+            let Ok(dir) = project_skill_dir(&project_root, project_base) else {
                 continue;
             };
             let Ok(entries) = fs::read_dir(&dir) else {
@@ -366,7 +366,7 @@ pub fn reconcile(
                     continue;
                 }
                 if keep_agent && desired_skills.contains(&name) {
-                    exclude_patterns.insert(format!("/{base}/skills/{name}"));
+                    exclude_patterns.insert(format!("/{project_base}/skills/{name}"));
                     continue;
                 }
                 if remove_link_entry(&path).is_ok() {
@@ -380,7 +380,7 @@ pub fn reconcile(
             if !agent.project_level || !desired_agent_ids.contains(&agent.id) {
                 continue;
             }
-            let Some(base) = scan::agent_base(&agent.id) else {
+            let Some(base) = scan::agent_project_base(&agent.id) else {
                 continue;
             };
             let dir = match project_skill_dir(&project_root, base) {
@@ -451,7 +451,7 @@ pub fn unlink_project(root: &Path, project: &Project) -> usize {
     };
     let central = scan::central_index(root);
     let mut removed = 0;
-    for (_, _, _, base, project_level) in scan::CATALOG {
+    for (_, _, _, _, base, project_level) in scan::CATALOG {
         if !project_level {
             continue;
         }
@@ -484,7 +484,7 @@ pub fn unlink_skill_from_projects(projects: &[Project], skill: &str, target: &Pa
             continue;
         };
         let mut patterns = Vec::new();
-        for (_, _, _, base, project_level) in scan::CATALOG {
+        for (_, _, _, _, base, project_level) in scan::CATALOG {
             if !project_level {
                 continue;
             }
@@ -534,7 +534,7 @@ pub fn project_views(
                         continue;
                     };
                     for agent in &agents {
-                        let Some(base) = scan::agent_base(&agent.id) else {
+                        let Some(base) = scan::agent_project_base(&agent.id) else {
                             continue;
                         };
                         let dir = match project_skill_dir(project_root, base) {
@@ -649,6 +649,42 @@ mod tests {
         assert!(!tmp.path().join("proj-b/.claude/skills/alpha").exists());
         let exclude = fs::read_to_string(tmp.path().join("proj-a/.git/info/exclude")).unwrap();
         assert!(exclude.contains("/.claude/skills/alpha"));
+    }
+
+    #[test]
+    fn opencode_uses_xdg_global_dir_and_project_opencode_dir() {
+        let tmp = setup();
+        let root = tmp.path().join("central");
+        let home = tmp.path();
+        fs::create_dir_all(home.join(".config/opencode/skills")).unwrap();
+        let installed = scan::agents(home, &root);
+        let opencode = installed
+            .iter()
+            .find(|agent| agent.id == "opencode")
+            .expect("应识别已安装的 OpenCode");
+        assert!(opencode.project_level);
+        assert_eq!(opencode.project_base, ".opencode");
+        assert!(
+            opencode
+                .dir
+                .replace('\\', "/")
+                .ends_with(".config/opencode/skills")
+        );
+
+        let proj = project(&tmp, "a", tmp.path().join("proj-a"), &["backend"]);
+        let projects = vec![proj];
+        let scoped = scopes(&[(
+            "alpha",
+            SkillScope::Tags {
+                tags: vec!["backend".into()],
+            },
+        )]);
+        reconcile(&root, home, &projects, &scoped);
+
+        assert!(tmp.path().join("proj-a/.opencode/skills/alpha").is_symlink());
+        assert!(!tmp.path().join("proj-a/.config/opencode").exists());
+        let exclude = fs::read_to_string(tmp.path().join("proj-a/.git/info/exclude")).unwrap();
+        assert!(exclude.contains("/.opencode/skills/alpha"));
     }
 
     #[test]
